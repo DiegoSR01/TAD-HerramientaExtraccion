@@ -308,9 +308,9 @@ def s_flujo(n):
              ("Inspeccionar la página", "diagnose_config(): señales JS, API, CAPTCHA, login"),
              ("Revisar restricciones", "page.report.blocked → AccessRestrictionError"),
              ("Adquirir y paginar", "scrape(): solo mismo host, max_pages, pausa"),
-             ("Transformar y validar", "transform_records(): limpieza + linaje"),
-             ("Guardar resultados y perfil", "save_results() + save_profile()"),
-             ("Comparar y reportar", "compare_and_store_snapshot() + report-*.json")]
+             ("Transformar y validar", "transformar_conjuntos(): limpieza + linaje"),
+             ("Guardar resultados y perfil", "guardar_datos() + save_profile()"),
+             ("Comparar y reportar", "compare_and_store_snapshot() + LEEME.md")]
     y = 180
     for i, (a, b) in enumerate(pasos, 1):
         col = CYAN if i != 3 else ROJO
@@ -438,9 +438,9 @@ def s_seleccion(n):
 
 
 def s_transformacion(n):
-    img, d = lienzo(n, "Transformación, calidad y linaje", "transform.py · transform_records()")
+    img, d = lienzo(n, "Transformación, calidad y linaje", "transform.py · transformar_conjuntos()")
     x = 70
-    for t_ in ["trim_whitespace", "collapse_whitespace", "deduplicate_record", "required_field_validation"]:
+    for t_ in ["recortar espacios", "colapsar espacios", "eliminar duplicados", "validar requeridos"]:
         x += pastilla(d, x, 190, t_, CYAN, fuente("m", 24), relleno=False) + 18
     caja(d, (60, 270, 940, 860), PANEL, AMBAR)
     d.text((90, 285), "Limpieza del dataset: antes → después", font=fuente("b", 30), fill=AMBAR)
@@ -454,22 +454,23 @@ def s_transformacion(n):
         y += 82
     fila = _df.iloc[0]
     caja(d, (990, 270, 1860, 860), (8, 16, 36), CYAN, 14)
-    d.text((1020, 285), "Una fila de linaje por cada valor", font=fuente("b", 30), fill=CYAN)
-    lin = ['{', '  "execution_id": "…",', '  "record_index": 0,', '  "source_url": "https://books.toscrape.com/",',
-           '  "acquired_at": "2026-11-09…",', '  "method": "requests",', '  "field": "titulo",',
-           f'  "value": "{fila["titulo"]}",', '  "validation_status": "valid",',
-           '  "transformations": ["trim_whitespace",', '     "collapse_whitespace",', '     "deduplicate_record"]', '}']
+    d.text((1020, 285), "Una fila de linaje por cada columna", font=fuente("b", 30), fill=CYAN)
+    lin = ['{', '  "conjunto": "registros",', '  "columna": "titulo",', '  "archivo": "datos_registros.csv",',
+           '  "origen": "h3 a::title",', '  "url_origen": "https://books.toscrape.com/",',
+           '  "metodo": "requests",', '  "porcentaje_completo": 100.0,',
+           f'  "ejemplo_valor": "{str(fila["titulo"])[:28]}",', '  "requerido": true,',
+           '  "transformaciones": "recortar espacios;', '     colapsar espacios; eliminar duplicados"', '}']
     for i, l in enumerate(lin):
         pintar_codigo(d, 1020, 345 + i * 36, l, fuente("m", 23))
     return img
 
 
 def s_almacenamiento(n):
-    img, d = lienzo(n, "Almacenamiento", "storage.py · save_results() + historial de corridas")
+    img, d = lienzo(n, "Almacenamiento", "storage.py · guardar_datos() + historial de corridas")
     tam = D["tam_kb"]
-    cartas = [("SQLite", f"books_toscrape.sqlite · {tam['sqlite']} KB", "tablas books (tipada) y lineage", CYAN),
+    cartas = [("SQLite", f"books_toscrape.sqlite · {tam['sqlite']} KB", "tablas books (tipada) y linaje", CYAN),
               ("CSV", f"books_toscrape.csv · {tam['csv']} KB", "tabla books, UTF-8", VERDE),
-              ("Excel", f"books_toscrape.xlsx · {tam['xlsx']} KB", "hojas books y lineage", AMBAR),
+              ("Excel", f"books_toscrape.xlsx · {tam['xlsx']} KB", "hojas books y linaje", AMBAR),
               ("JSON", "formato nativo de la herramienta", "registros y linaje", (192, 132, 252))]
     for i, (a, b, c, col) in enumerate(cartas):
         x = 60 + i * 450
@@ -481,9 +482,9 @@ def s_almacenamiento(n):
     d.text((90, 590), "Opcionales", font=fuente("b", 30), fill=TXT)
     d.text((90, 640), "PostgreSQL (SCRAPER_POSTGRES_DSN) y MongoDB (SCRAPER_MONGODB_URI): las cadenas de conexión nunca van en el código ni en perfiles.", font=fuente("n", 25), fill=MUTED)
     caja(d, (60, 740, 1860, 870), PANEL, (70, 110, 170))
-    d.text((90, 758), "Junto a los datos, cada corrida deja", font=fuente("b", 30), fill=TXT)
+    d.text((90, 758), "Cada corrida deja su carpeta <fecha>_<hhmm>_<dominio> con", font=fuente("b", 30), fill=TXT)
     x = 90
-    for t_ in ["profiles/ (perfil del sitio)", "report-<id>.json", "smart_scraper.log", "historial para comparar corridas"]:
+    for t_ in ["LEEME.md", "linaje.csv", "reporte.json", "perfil_sitio.json", "ejecucion.log"]:
         x += pastilla(d, x, 808, t_, CYAN, fuente("n", 24), relleno=False) + 16
     return img
 

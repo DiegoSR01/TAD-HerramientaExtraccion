@@ -15,8 +15,21 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
 
+# Valores automáticos de ``config_extraer_todo`` (la interfaz no los pide al usuario).
+MAX_REGISTROS_AUTO = 1000
+MAX_PAGINAS_AUTO = 5
+TIMEOUT_AUTO = 20
+PAUSA_AUTO = 1.5
+SCROLLS_NAVEGADOR = 3
+
+
 class AcquisitionMethod(str, Enum):
-    """Método de adquisición de contenido: Requests, Selenium, Playwright o API."""
+    """Método de adquisición: automático, Requests, Selenium, Playwright o API.
+
+    ``AUTO`` empieza con Requests y cambia solo a un navegador real (Selenium o
+    Playwright, si están instalados) cuando la página se genera con JavaScript.
+    """
+    AUTO = "auto"
     REQUESTS = "requests"
     SELENIUM = "selenium"
     PLAYWRIGHT = "playwright"
@@ -48,7 +61,7 @@ class ScrapeConfig:
     Use ``validate`` antes de ejecutar.
     """
     url: str
-    method: AcquisitionMethod = AcquisitionMethod.REQUESTS
+    method: AcquisitionMethod = AcquisitionMethod.AUTO
     item_selector: str = ""
     fields: list[FieldRule] = field(default_factory=list)
     json_records_path: str = ""
@@ -63,6 +76,9 @@ class ScrapeConfig:
     headless: bool = True
     # Espera máxima a que una persona resuelva un CAPTCHA (al agotarse = omitir).
     captcha_timeout_seconds: int = 300
+    # Guarda un registro por cada elemento del DOM (ver ``jerarquia``) en lugar
+    # de aplicar selectores; el límite es ``jerarquia.MAX_NODOS_DOM`` por página.
+    extraer_dom: bool = False
     authorized_api: bool = False
     headers: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -71,7 +87,8 @@ class ScrapeConfig:
 
         Comprueba esquema http/https, ausencia de credenciales o tokens en la URL,
         y los límites: tiempo 1-30 s, registros 1-1000, páginas 1-10, clics 0-5,
-        desplazamientos 0-5, pausa mínima de 1 s, espera por CAPTCHA 10-3600 s, autorización explícita para API,
+        desplazamientos 0-5, pausa mínima de 1 s, espera por CAPTCHA 10-3600 s, autorización explícita para API (sin campos se aplana el JSON completo),
+        jerarquía DOM solo con HTML,
         campos únicos y encabezados sin saltos de línea.
 
         Raises:
@@ -98,19 +115,21 @@ class ScrapeConfig:
             raise ValueError("El máximo de clics de carga debe estar entre 0 y 5.")
         if self.load_more_clicks and (
             not self.load_more_selector
-            or self.method not in {AcquisitionMethod.SELENIUM, AcquisitionMethod.PLAYWRIGHT}
+            or self.method not in {
+                AcquisitionMethod.AUTO, AcquisitionMethod.SELENIUM, AcquisitionMethod.PLAYWRIGHT,
+            }
         ):
-            raise ValueError("La carga bajo demanda requiere un selector y Selenium o Playwright.")
+            raise ValueError("La carga bajo demanda requiere un selector y Selenium o Playwright (o modo automático).")
         if self.delay_seconds < 1:
             raise ValueError("El intervalo entre páginas debe ser de al menos 1 segundo.")
         if not 0 <= self.scroll_steps <= 5:
             raise ValueError("El número de desplazamientos debe estar entre 0 y 5.")
         if not 10 <= self.captcha_timeout_seconds <= 3600:
             raise ValueError("La espera por CAPTCHA debe estar entre 10 y 3600 segundos.")
+        if self.extraer_dom and self.method == AcquisitionMethod.API:
+            raise ValueError("La jerarquía DOM solo se extrae de páginas HTML, no de una API JSON.")
         if self.method == AcquisitionMethod.API and not self.authorized_api:
             raise ValueError("La extracción API requiere confirmar que el endpoint está autorizado.")
-        if self.method == AcquisitionMethod.API and not self.fields:
-            raise ValueError("Define al menos un campo para extraer JSON de una API.")
         if any(not rule.name.strip() or not rule.selector.strip() for rule in self.fields):
             raise ValueError("Cada campo necesita un nombre y un selector/ruta.")
         if len({rule.name for rule in self.fields}) != len(self.fields):
@@ -123,6 +142,52 @@ class ScrapeConfig:
             for key, value in self.headers.items()
         ):
             raise ValueError("Se encontró un nombre de encabezado no válido.")
+
+
+def config_extraer_todo(
+    url: str,
+    method: AcquisitionMethod = AcquisitionMethod.AUTO,
+    *,
+    authorized_api: bool = False,
+    extraer_dom: bool = False,
+    headless: bool = True,
+) -> ScrapeConfig:
+    """Configuración «extraer todo» que usa la interfaz: solo hacen falta URL y método.
+
+    Valores automáticos: campos y selectores vacíos (se detectan solos), la
+    paginación detectada se sigue hasta 5 páginas del mismo host, hasta 1000
+    registros, pausa de 1,5 s entre páginas, 20 s de tiempo límite y, con
+    navegador, 3 desplazamientos para cargar el contenido diferido. Se mantienen
+    todos los límites de seguridad de ``ScrapeConfig.validate``.
+
+    Args:
+        url: URL a extraer.
+        method: método de adquisición (por defecto automático).
+        authorized_api: confirmación de autorización del endpoint (método API).
+        extraer_dom: guardar la jerarquía DOM completa además de lo habitual.
+        headless: navegador sin ventana (se relanza visible si hay un CAPTCHA).
+
+    Returns:
+        Configuración ya validada.
+
+    Raises:
+        ValueError: si la URL o la combinación no es válida.
+    """
+    config = ScrapeConfig(
+        url=url.strip(),
+        method=method,
+        max_records=MAX_REGISTROS_AUTO,
+        max_pages=MAX_PAGINAS_AUTO,
+        timeout_seconds=TIMEOUT_AUTO,
+        delay_seconds=PAUSA_AUTO,
+        scroll_steps=SCROLLS_NAVEGADOR if method in {
+            AcquisitionMethod.SELENIUM, AcquisitionMethod.PLAYWRIGHT} else 0,
+        headless=headless,
+        extraer_dom=extraer_dom,
+        authorized_api=authorized_api,
+    )
+    config.validate()
+    return config
 
 
 def parse_field_rules(text: str) -> list[FieldRule]:

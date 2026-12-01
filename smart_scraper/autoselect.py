@@ -51,6 +51,15 @@ _CLASES_RUIDO = {
 }
 # Pistas de menús o navegación en etiquetas, clases o id de los ancestros.
 _PISTAS_MENU = re.compile(r"menu|dropdown|navbar|(^|[-_])nav($|[-_])|sidebar|breadcrumb|offcanvas|drawer")
+# Palabras (separadas por -, _ o espacios) de ids/clases que marcan cabeceras, pies,
+# marca y similares: lo que contienen no es el contenido principal.
+_TOKENS_CHROME = {
+    "header", "footer", "brand", "branding", "logo", "social", "cookie", "cookies", "masthead",
+    "topbar", "navbar", "nav", "toolbar", "banner", "menu",
+}
+_VALORES_CHROME = {"top", "header", "footer", "brand", "logo", "social", "cookie", "cookies", "banner"}
+# Plantillas sin renderizar ({{ x }}, {% x %}): no son datos.
+_PLANTILLA = re.compile(r"\{\{.*?\}\}|\{%.*?%\}|<%.*?%>", re.DOTALL)
 _CLASE_VALIDA = re.compile(r"^[A-Za-z_][A-Za-z_-]*$")
 # Prefijos de clases utilitarias (Bootstrap, Tailwind...) que cambian entre registros.
 _PREFIJO_UTILIDAD = re.compile(
@@ -180,9 +189,13 @@ def _en_navegacion(elemento: Tag) -> bool:
             continue
         if nodo.name in _ZONAS_NAVEGACION or nodo.get("role") in {"navigation", "menu", "menubar"}:
             return True
-        pistas = " ".join([nodo.name, nodo.get("id") or "", *(nodo.get("class") or [])]).lower()
+        valores = [(nodo.get("id") or "").lower(), *(c.lower() for c in (nodo.get("class") or []))]
+        pistas = " ".join([nodo.name, *valores])
         if _PISTAS_MENU.search(pistas):
             return True
+        for valor in valores:
+            if valor in _VALORES_CHROME or _TOKENS_CHROME.intersection(re.split(r"[-_\s]+", valor)):
+                return True
     return False
 
 
@@ -314,11 +327,17 @@ def _candidatos_de(item: Tag, encabezados: list[str]) -> list[tuple[str, str | N
     for elemento in elementos:
         if elemento.name in _IGNORADAS or any(p.name in _IGNORADAS for p in elemento.parents if p is not item):
             continue
+        if _dentro_de_configuracion(item, elemento):
+            continue  # bloques ocultos o de configuración de la plantilla
         ruta = _ruta(item, elemento)
         base = _nombre_base(item, elemento, encabezados)
         propio = _texto_propio(elemento)
         completo = _texto(elemento)
-        if any(char.isalnum() for char in propio) and len(propio) >= 0.5 * len(completo):
+        if (
+            any(char.isalnum() for char in propio)
+            and len(propio) >= 0.5 * len(completo)
+            and not _PLANTILLA.search(propio)
+        ):
             salida.append((ruta or SELECTOR_PROPIO, None, base))
         atributos = _ATRIBUTOS.get(elemento.name, _ATRIBUTOS["*"])
         for atributo in atributos:
@@ -346,6 +365,8 @@ def _valor(item: Tag, ruta: str, atributo: str | None) -> str | None:
     valor = elegido.get(atributo) if atributo else _texto(elegido)
     if isinstance(valor, list):
         valor = " ".join(valor)
+    if valor and _PLANTILLA.search(valor):
+        return None  # plantilla sin renderizar: no es un dato
     return valor or None
 
 
@@ -358,6 +379,70 @@ def _es_relleno(clave: tuple[str, str | None], valor: str) -> bool:
     es_enlace = re.match(r"^a(?:[.:]|$)", ultimo) is not None
     etiqueta = valor.rstrip().endswith(":")  # "Capital:", "Precio:"
     return (es_enlace and len(valor) <= 25) or etiqueta or len(valor) <= 1
+
+
+# Nombres que solo reflejan la etiqueta HTML (no describen el contenido): se intenta
+# deducir uno mejor a partir del contenido de los valores.
+_NOMBRES_GENERICOS = {
+    "texto", "enlace", "elemento", "columna", "detalle", "destacado", "enfasis", "valor", "etiqueta", "campo",
+}
+# Palabras de clases que describen el contenedor y no el dato (``image_container``, ``thumbnail``).
+_PALABRAS_DEBILES = {
+    "container", "wrapper", "thumbnail", "thumb", "link", "inner", "content", "box", "image", "img",
+    "picture", "figure", "media",
+}
+_FECHA = re.compile(
+    r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)|(?<!\d)\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}(?!\d)"
+    r"|(?<!\w)\d{1,2}\s+(?:de\s+)?(?:ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic|jan|apr|aug|dec)[a-z]*\.?(?!\w)"
+    r"|(?<!\w)(?:ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic|jan|apr|aug|dec)[a-z]*\.?\s+\d{1,2}(?!\d)",
+    re.IGNORECASE,
+)
+_PRECIO = re.compile(
+    r"^\s*(?:[$€£¥]|US\$|USD|EUR|MXN)\s?\d[\d.,]*\s*(?:USD|EUR|MXN|€)?\s*$|^\s*\d[\d.,]*\s?(?:€|USD|EUR|MXN|\$)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _fraccion(valores: list[str | None], patron: re.Pattern, completo: bool = False) -> float:
+    textos = [valor for valor in valores if valor]
+    if not textos:
+        return 0.0
+    buscar = patron.fullmatch if completo else patron.search
+    return sum(1 for texto in textos if buscar(texto)) / len(textos)
+
+
+def _nombre_semantico(nombre: str, atributo: str | None, elemento: Tag | None, valores: list[str | None]) -> str:
+    """Mejora un nombre genérico (``texto``, ``enlace_url``...) usando el contenido del campo.
+
+    Deduce url (href), imagen (src), fecha, precio, autor, titulo y descripcion.
+    Si el nombre ya viene de una clase CSS informativa, se conserva.
+    """
+    raiz, _, sufijo = nombre.rpartition("_")
+    if atributo:
+        palabras = set(raiz.split("_")) if raiz else set()
+        if raiz in _NOMBRES_GENERICOS or raiz == "titulo" or palabras <= _PALABRAS_DEBILES:
+            return {
+                "href": "url", "src": "imagen", "alt": "imagen_alt", "title": "titulo", "datetime": "fecha",
+            }.get(atributo, nombre)
+        return nombre
+    if nombre not in _NOMBRES_GENERICOS or elemento is None:
+        return nombre
+    clases = " ".join(elemento.get("class") or []).lower()
+    if elemento.name == "time":
+        return "fecha"
+    rel = elemento.get("rel")
+    if (rel and "author" in rel) or elemento.get("itemprop") == "author" or re.search(r"author|autor|byline", clases):
+        return "autor"
+    if elemento.name in {"h1", "h2", "h3", "h4", "h5", "h6"} or elemento.find_parent(["h1", "h2", "h3", "h4", "h5", "h6"]):
+        return "titulo"
+    if _fraccion(valores, _FECHA) >= 0.6 and _fraccion([v for v in valores if v and len(v) <= 40], _FECHA) >= 0.6:
+        return "fecha"
+    if _fraccion(valores, _PRECIO, completo=True) >= 0.6:
+        return "precio"
+    textos = [valor for valor in valores if valor]
+    if textos and sum(len(t) for t in textos) / len(textos) >= 80:
+        return "descripcion"
+    return "texto"
 
 
 def _detectar_campos(items: list[Tag]) -> list[FieldRule]:
@@ -381,6 +466,8 @@ def _detectar_campos(items: list[Tag]) -> list[FieldRule]:
         cobertura = len(presentes) / len(muestra)
         if cobertura < COBERTURA_MINIMA:
             continue
+        if presentes and sum(1 for v in presentes if _TOKEN_CODIGO.match(v.strip())) >= 0.6 * len(presentes)                 and atributo_de(clave) is None:
+            continue  # valores tipo "sec-spacing", "false": configuración, no datos
         if len(muestra) >= MIN_REPETICIONES and len(set(presentes)) == 1 and _es_relleno(clave, presentes[0]):
             continue  # constante: "Leer más", "(about)", un mismo enlace...
         firma = tuple(valores)
@@ -394,13 +481,30 @@ def _detectar_campos(items: list[Tag]) -> list[FieldRule]:
         conservar = {id(columna) for columna in mejores}
         columnas = [columna for columna in columnas if id(columna) in conservar]
 
+    propuestos: list[tuple[str, str, str | None]] = []  # (nombre, ruta, atributo)
+    for (ruta, atributo), valores, _cobertura in columnas:
+        nombre = nombres[(ruta, atributo)] or "campo"
+        elemento = next(
+            (
+                item if ruta == SELECTOR_PROPIO else item.select_one(ruta)
+                for item, valor in zip(muestra, valores) if valor is not None
+            ),
+            None,
+        )
+        propuestos.append((_nombre_semantico(nombre, atributo, elemento, valores), ruta, atributo))
+    # Los nombres genéricos repetidos se numeran desde 1 (texto_1, texto_2); el resto, desde el segundo.
+    genericos = {n for n, _, _ in propuestos if n in _NOMBRES_GENERICOS}
+    repetidos = {n for n in genericos if sum(1 for p, _, _ in propuestos if p == n) > 1}
     reglas: list[FieldRule] = []
     usados: dict[str, int] = {}
-    for (ruta, atributo), _valores, _cobertura in columnas:
-        nombre = nombres[(ruta, atributo)] or "campo"
+    ocupados = {n for n, _, _ in propuestos if n not in repetidos}
+    for nombre, ruta, atributo in propuestos:
         usados[nombre] = usados.get(nombre, 0) + 1
-        if usados[nombre] > 1:
+        if nombre in repetidos:
             nombre = f"{nombre}_{usados[nombre]}"
+        elif usados[nombre] > 1:
+            alternativo = f"{nombre}_completo" if atributo == "title" else ""
+            nombre = alternativo if alternativo and alternativo not in ocupados else f"{nombre}_{usados[nombre]}"
         reglas.append(FieldRule(name=nombre, selector=ruta, attribute=atributo))
     return reglas
 
@@ -426,13 +530,75 @@ def detectar_paginacion(soup: BeautifulSoup) -> str:
 
 
 # ------------------------------------------------------------------- entrada
+# Texto que parece configuración o código, no contenido: "sec-spacing", "bg-primary-blue", "false".
+_TOKEN_CODIGO = re.compile(r"^(?:(?=[a-z0-9_-]*[a-z])[a-z0-9]+(?:[-_][a-z0-9]+)+|true|false|null|none|undefined|style|[0-9.]+(?:px|em|rem))$")
+# Bloques de configuración u ocultos (metadatos de plantillas tipo Adobe/AEM, solo para lectores de pantalla...).
+_PISTAS_OCULTO = re.compile(r"metadata|config|settings|hidden|sr-only|visually-hidden|screen-reader|d-none")
+
+
+def atributo_de(clave: tuple[str, str | None]) -> str | None:
+    """Atributo HTML de una clave ``(ruta, atributo)`` de campo candidato."""
+    return clave[1]
+
+
+def _dentro_de_configuracion(item: Tag, elemento: Tag) -> bool:
+    """``True`` si ``elemento`` (o un ancestro dentro de ``item``) está oculto o es configuración."""
+    nodo = elemento
+    while isinstance(nodo, Tag) and nodo is not item:
+        estilo = (nodo.get("style") or "").replace(" ", "").lower()
+        if nodo.has_attr("hidden") or nodo.get("aria-hidden") == "true" or "display:none" in estilo:
+            return True
+        pistas = " ".join([nodo.get("id") or "", *(nodo.get("class") or [])]).lower()
+        if pistas and _PISTAS_OCULTO.search(pistas):
+            return True
+        nodo = nodo.parent
+    return False
+
+
+def _parece_codigo(elementos: list[Tag]) -> bool:
+    """``True`` si la mayoría de los textos hoja del grupo son tokens de CSS/configuración."""
+    hojas: list[str] = []
+    for elemento in elementos[:20]:
+        for nodo in elemento.find_all(string=True):
+            texto = nodo.strip()
+            if texto:
+                hojas.append(texto)
+    if len(hojas) < 3:
+        return False
+    codigo = sum(1 for texto in hojas if _TOKEN_CODIGO.match(texto))
+    return codigo >= 0.6 * len(hojas)
+
+
+def _oculto_o_configuracion(elemento: Tag) -> bool:
+    """``True`` si el elemento o un ancestro está oculto o es un bloque de configuración."""
+    for nodo in (elemento, *elemento.parents):
+        if not isinstance(nodo, Tag) or nodo.name in {"[document]", "html", "body"}:
+            continue
+        estilo = (nodo.get("style") or "").replace(" ", "").lower()
+        if nodo.has_attr("hidden") or nodo.get("aria-hidden") == "true" or "display:none" in estilo:
+            return True
+        pistas = " ".join([nodo.get("id") or "", *(nodo.get("class") or [])]).lower()
+        if pistas and _PISTAS_OCULTO.search(pistas):
+            return True
+    return False
+
+
 def _puntaje(elementos: list[Tag], campos: list[FieldRule]) -> float:
     if not campos:
         return 0.0
+    if _parece_codigo(elementos):
+        return 0.0  # configuración de la plantilla, no datos
     texto_medio = sum(len(_texto(elemento)) for elemento in elementos[:40]) / min(len(elementos), 40)
+    if texto_medio < 4:
+        return 0.0  # sin texto con significado
     puntaje = len(elementos) * min(len(campos), 8) * math.log1p(texto_medio)
+    muestra = [_texto(elemento) for elemento in elementos[:40]]
+    if len(set(muestra)) < 0.5 * len(muestra):
+        puntaje *= 0.3  # textos casi idénticos: marca, repeticiones de la cabecera
     if _en_navegacion(elementos[0]):
         puntaje *= 0.1
+    if _oculto_o_configuracion(elementos[0]):
+        puntaje *= 0.05
     if _solo_enlaces(campos):
         puntaje *= 0.4
     if len(campos) == 1:

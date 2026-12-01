@@ -11,6 +11,7 @@ sin intentar evadir la restricción.
 from __future__ import annotations
 
 import re
+import urllib.robotparser
 from dataclasses import asdict, dataclass, field
 from urllib.parse import urljoin, urlparse
 
@@ -18,6 +19,10 @@ import requests
 from bs4 import BeautifulSoup
 
 MAX_HTML_BYTES = 2_000_000
+# Respeta robots.txt (agente "*"). Se puede desactivar en pruebas con
+# ``inspector.VERIFICAR_ROBOTS = False`` o con ``inspect_url(..., verificar_robots_txt=False)``.
+VERIFICAR_ROBOTS = True
+_CACHE_ROBOTS: dict[str, tuple[urllib.robotparser.RobotFileParser | None, str]] = {}
 DEFAULT_USER_AGENT = "SmartWebScraper/1.0 (user-initiated; responsible access)"
 # --- Detección de CAPTCHA (centralizada en ``detectar_captcha``) ---
 # iframes de proveedores de CAPTCHA: se revisa el atributo ``src``.
@@ -44,7 +49,9 @@ class InspectionReport:
         status_code, content_type, title: datos básicos de la respuesta.
         rendering: "HTML estático" o "dinámico o mixto" (heurístico).
         authentication_detected, captcha_detected: señales de restricción.
-        blocked: ``True`` si hay 401/403/429 o CAPTCHA; se debe detener el acceso.
+        blocked: ``True`` si hay 401/403/429, CAPTCHA o una regla de robots.txt que
+            lo impide; se debe detener el acceso.
+        robots_bloqueado: ``True`` si robots.txt no permite leer esta URL.
         pagination_detected, load_more_detected, infinite_scroll_suspected,
         user_interaction_suspected: señales de carga bajo demanda.
         tables_detected: ``True`` si el HTML contiene tablas ``<table>``.
@@ -60,6 +67,7 @@ class InspectionReport:
     authentication_detected: bool = False
     captcha_detected: bool = False
     blocked: bool = False
+    robots_bloqueado: bool = False
     pagination_detected: bool = False
     load_more_detected: bool = False
     infinite_scroll_suspected: bool = False
@@ -133,8 +141,56 @@ class InspectionError(RuntimeError):
     pass
 
 
+def limpiar_cache_robots() -> None:
+    """Olvida los robots.txt ya leídos (útil en pruebas)."""
+    _CACHE_ROBOTS.clear()
+
+
+def verificar_robots(url: str, timeout: float = 10) -> tuple[bool, str]:
+    """Consulta el robots.txt del sitio y dice si ``url`` puede leerse (agente ``*``).
+
+    Reglas: robots.txt con respuesta 200 se interpreta; 4xx (no existe) = permitido;
+    un fallo de red o un 5xx se trata como permitido, pero con un mensaje de aviso.
+
+    Returns:
+        ``(permitido, mensaje)``. ``mensaje`` explica el bloqueo o el aviso ("" si todo bien).
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return True, ""
+    origen = f"{parsed.scheme}://{parsed.netloc}"
+    if origen not in _CACHE_ROBOTS:
+        parser: urllib.robotparser.RobotFileParser | None = None
+        aviso = ""
+        try:
+            respuesta = requests.get(
+                f"{origen}/robots.txt",
+                timeout=timeout,
+                headers={"User-Agent": DEFAULT_USER_AGENT},
+                allow_redirects=True,
+            )
+            if respuesta.status_code == 200:
+                parser = urllib.robotparser.RobotFileParser()
+                parser.parse(respuesta.text[:500_000].splitlines())
+            elif respuesta.status_code >= 500:
+                aviso = f"No se pudo leer robots.txt (HTTP {respuesta.status_code}); se continúa con cautela."
+        except requests.RequestException as exc:
+            aviso = f"No se pudo consultar robots.txt ({type(exc).__name__}); se continúa con cautela."
+        _CACHE_ROBOTS[origen] = (parser, aviso)
+    parser, aviso = _CACHE_ROBOTS[origen]
+    if parser is not None and not parser.can_fetch("*", url):
+        return False, (
+            f"robots.txt de {parsed.netloc} no permite el acceso automatizado a esta ruta; "
+            "no se extraerán datos. Consulta al responsable del sitio."
+        )
+    return True, aviso
+
+
 def inspect_url(
-    url: str, timeout_seconds: int = 15, headers: dict[str, str] | None = None
+    url: str,
+    timeout_seconds: int = 15,
+    headers: dict[str, str] | None = None,
+    verificar_robots_txt: bool | None = None,
 ) -> InspectedPage:
     """Hace una sola solicitud GET con tamaño máximo y sin seguir páginas automáticamente.
 
@@ -145,6 +201,8 @@ def inspect_url(
         url: URL http/https a inspeccionar.
         timeout_seconds: tiempo límite de la solicitud.
         headers: encabezados autorizados adicionales (no se almacenan).
+        verificar_robots_txt: ``None`` usa ``VERIFICAR_ROBOTS``; ``False`` omite la
+            consulta de robots.txt. Si lo prohíbe, el informe queda ``blocked``.
 
     Returns:
         ``InspectedPage`` con el diagnóstico y el cuerpo descargado.
@@ -179,7 +237,15 @@ def inspect_url(
         )
         response_headers = {"Content-Type": response.headers.get("Content-Type", "")}
         encoding = response.encoding
+        final_url = response.url
         response.close()
+        if VERIFICAR_ROBOTS if verificar_robots_txt is None else verificar_robots_txt:
+            permitido, mensaje = verificar_robots(final_url, min(timeout_seconds, 10))
+            if not permitido:
+                report.blocked = True
+                report.robots_bloqueado = True
+            if mensaje:
+                report.warnings.append(mensaje)
         return InspectedPage(report, body, response_headers, encoding)
     except requests.RequestException as exc:
         raise InspectionError(f"No se pudo inspeccionar la URL: {exc}") from exc

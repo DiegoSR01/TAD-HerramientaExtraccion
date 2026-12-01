@@ -309,18 +309,18 @@ def ejecutar(esc: dict) -> dict:
     if not res["permitido_por_robots"]:
         res.update(estado="omitido_robots", registros=0, paginas=0, advertencias=[],
                    error="robots.txt no permite esta ruta para el User-Agent de la herramienta.",
-                   execution_id="", diagnostico={}, salidas=[])
+                   execution_id="", diagnostico={}, salidas=[], carpeta="")
     else:
         outcome, error = None, ""
         try:
-            outcome = run_job(cfg, salida, "excel")
+            outcome = run_job(cfg, salida)
         except RunFailure as exc:
             outcome, error = exc.outcome, str(exc)
         except Exception as exc:  # fallo previo al informe (p. ej. validacion)
             error = f"{type(exc).__name__}: {exc}"
         if outcome is None:
             res.update(estado="failed", registros=0, paginas=0, advertencias=[], error=error,
-                       execution_id="", diagnostico={}, salidas=[])
+                       execution_id="", diagnostico={}, salidas=[], carpeta="")
         else:
             rep = outcome.report
             res.update(estado=rep.status, registros=rep.records_saved, paginas=rep.pages_visited,
@@ -328,7 +328,10 @@ def ejecutar(esc: dict) -> dict:
                        execution_id=rep.execution_id, diagnostico=outcome.diagnostic,
                        salidas=[Path(p).relative_to(ROOT).as_posix() if Path(p).is_absolute() else p
                                 for p in rep.output_paths], cambios=rep.changes,
-                       iniciado_utc=rep.started_at)
+                       iniciado_utc=rep.started_at,
+                       carpeta=str(outcome.carpeta) if outcome.carpeta else "",
+                       principal=rep.principal(),
+                       archivo_linaje=rep.to_dict()["archivos_clave"]["linaje"])
     diag = res["diagnostico"]
     res["diagnostico_resumen"] = resumen_diagnostico(diag)
     res["mecanismo_detectado"] = mecanismo_detectado(diag, esc)
@@ -370,15 +373,16 @@ def consolidar(resultados: list[dict]) -> dict:
     for esc, res in zip(ESCENARIOS, resultados):
         if res["estado"] != "completed":
             continue
-        xlsx = next((RUNS / esc["id"]).glob("records-*.xlsx"), None)
-        if xlsx is None:
+        principal = res.get("principal")
+        carpeta = Path(res.get("carpeta") or "")
+        if not principal or not (carpeta / principal["archivo"]).exists():
             continue
-        df = limpiar(pd.read_excel(xlsx, sheet_name="records"), esc)
+        df = limpiar(pd.read_csv(carpeta / principal["archivo"], encoding="utf-8-sig"), esc)
         if df.empty:
             continue
-        lin = pd.read_excel(xlsx, sheet_name="lineage")
+        lin = pd.read_csv(carpeta / res.get("archivo_linaje", "linaje.csv"), encoding="utf-8-sig")
+        lin = lin[lin["conjunto"] == principal["nombre"]].astype(str)
         lin.insert(0, "escenario", esc["id"])
-        lin["transformations"] = lin["transformations"].astype(str)
         linajes.append(lin)
         ancho = df.copy()
         ancho.insert(0, "registro_id", range(1, len(ancho) + 1))
@@ -468,16 +472,18 @@ def escribir_matriz(resultados: list[dict], fecha: str) -> Path:
             r["nombre"], r["sitio"], r["mecanismo_detectado"], f"{r['estrategia']} [{r['metodo']}]",
             resultado, r["registros"], r["proteccion"], r["viabilidad"], obs]) + " |")
     lineas += ["", "Evidencia completa: `docs/evidencias/extraccion_" + fecha + ".json`; informes por "
-               "escenario en `datasets/multisitio/runs/<escenario>/report-*.json`.", ""]
+               "escenario en `datasets/multisitio/runs/<escenario>/<sitio>_<fecha>_<hhmm>/` "
+               "(`<sitio>_LEEME.md`, `<sitio>_reporte.json`, `<sitio>_linaje.csv`, `<sitio>_dataset.xlsx`, "
+               "`<sitio>_datos.json`, `<sitio>_base_datos.sqlite` y `csv/<sitio>_<conjunto>.csv` por conjunto).", ""]
     destino = EVIDENCIAS / "MATRIZ_ESCENARIOS.md"
     destino.write_text("\n".join(lineas), encoding="utf-8")
     return destino
 
 
 def retirar_residuos() -> None:
-    """Quita logs e historiales locales de las corridas (ruido; el informe JSON ya lo conserva)."""
+    """Quita los historiales de cambios locales de las corridas (ruido; cada carpeta conserva su reporte)."""
     logging.shutdown()  # libera los manejadores de archivo (en Windows bloquean el borrado)
-    for patron in ("smart_scraper.log", ".scraper_history.sqlite3"):
+    for patron in (".historial_cambios.sqlite3",):
         for f in RUNS.glob(f"*/{patron}"):
             try:
                 f.unlink()

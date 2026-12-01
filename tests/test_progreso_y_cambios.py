@@ -20,9 +20,10 @@ from smart_scraper.storage import compare_and_store_snapshot, json_structure_sig
 def test_progress_reports_nine_steps_in_order(site, tmp_path):
     events = []
     config = ScrapeConfig(
-        url=f"{site}/static", item_selector="article", fields=[FieldRule("title", "h2")]
+        url=f"{site}/static", method=AcquisitionMethod.REQUESTS,
+        item_selector="article", fields=[FieldRule("title", "h2")],
     )
-    run_job(config, tmp_path, "csv", progress=lambda *event: events.append(event))
+    run_job(config, tmp_path, progress=lambda *event: events.append(event))
     assert all(event[1] == 9 and event[4] in {"running", "done", "error", "blocked"} for event in events)
     done_steps = [event[0] for event in events if event[4] == "done"]
     assert sorted(set(done_steps)) == list(range(1, 10))
@@ -38,10 +39,11 @@ def test_progress_reports_nine_steps_in_order(site, tmp_path):
 def test_progress_reports_page_by_page_in_engine_step(site, tmp_path):
     events = []
     config = ScrapeConfig(
-        url=f"{site}/pagination", item_selector="article", fields=[FieldRule("title", "h2")],
+        url=f"{site}/pagination", method=AcquisitionMethod.REQUESTS,
+        item_selector="article", fields=[FieldRule("title", "h2")],
         pagination_selector="a.next", max_pages=2, delay_seconds=1,
     )
-    run_job(config, tmp_path, "csv", progress=lambda *event: events.append(event))
+    run_job(config, tmp_path, progress=lambda *event: events.append(event))
     pages = [event for event in events if event[0] == 6 and "visitada:" in event[3]]
     assert len(pages) == 2 and "2 registros acumulados" in pages[-1][3]
 
@@ -171,6 +173,7 @@ def test_run_job_reports_selector_and_structure_changes_between_runs(site, tmp_p
     base = dict(url=f"{site}/api/products", method=AcquisitionMethod.API, authorized_api=True,
                 json_records_path="items")
     first = run_job(ScrapeConfig(**base, fields=[FieldRule("id", "id"), FieldRule("name", "name")]), tmp_path)
+    assert first.carpeta.parent == tmp_path
     assert first.report.changes == {"baseline_created": True}
     second = run_job(ScrapeConfig(**base, fields=[FieldRule("id", "id"), FieldRule("title", "name")]), tmp_path)
     changes = second.report.changes

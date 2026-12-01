@@ -11,9 +11,9 @@ Qué hace, en orden:
     3. Recorre en VS Code los archivos clave: extractor.py (_acquire_selenium), app.py (run_job)
        y config.py (ScrapeConfig).
     4. Abre una terminal y ejecuta ``pytest -v`` (14 pruebas).
-    5. Abre la GUI Tkinter real del proyecto, "teclea" la configuración de books.toscrape.com,
-       pulsa "1. Inspeccionar" y luego "2. Extraer y guardar" con Selenium y Chrome VISIBLE
-       (3 páginas, pausa de 2 s, solo el sandbox de práctica).
+    5. Abre la GUI Tkinter real del proyecto, "teclea" la URL de books.toscrape.com,
+       elige el tipo Selenium y pulsa "Extraer todo" con Chrome VISIBLE (hasta 5 páginas
+       con la pausa automática, solo el sandbox de práctica).
     6. Abre en VS Code el CSV que acaba de generar la herramienta.
     7. Detiene la grabación, crea ``demo_en_vivo.srt`` con la narración sincronizada a los
        instantes reales de cada paso, quema los subtítulos y escribe ``guion_demo_en_vivo.md``
@@ -81,9 +81,9 @@ NARRACION = {
     "gui": "Abrimos la interfaz gráfica de la herramienta. Ingresamos la URL de books.toscrape.com, "
            "un sitio creado para practicar extracción, elegimos el método Selenium con el navegador visible "
            "y definimos los selectores CSS de cada campo.",
-    "inspeccion": "Primero pulsamos Inspeccionar. La herramienta diagnostica el sitio: título, señales "
+    "inspeccion": "Solo escribimos la URL y elegimos Selenium. La herramienta diagnostica el sitio: señales "
                   "de JavaScript, paginación y si existe CAPTCHA o autenticación.",
-    "extraccion": "Después pulsamos Extraer y guardar. Selenium abre Chrome, carga cada página, sigue el "
+    "extraccion": "Pulsamos Extraer todo. Selenium abre Chrome, carga cada página, sigue el "
                   "enlace siguiente y respeta la pausa entre solicitudes. Al terminar, el panel muestra "
                   "el informe con el número de registros y las validaciones.",
     "resultado": "Por último abrimos el CSV generado: cada libro con su título, precio, disponibilidad, "
@@ -300,14 +300,16 @@ def demo_gui() -> None:
     # Configuración tecleada
     pausa(4000)
     teclear(win.url, DEMO_URL)
-    fijar(win.method, "selenium")
-    acciones.append((500, lambda: win.headless.set(False)))
-    teclear(win.item_selector, "article.product_pod")
-    teclear(win.fields, DEMO_CAMPOS, es_text=True, ms=22)
-    teclear(win.pagination_selector, "li.next a")
-    fijar(win.max_pages, "3")
-    fijar(win.max_records, "60")
-    fijar(win.delay, "2")
+    # La GUI mínima solo pide URL y tipo; el navegador se muestra visible solo para la grabación.
+    acciones.append((400, lambda: win.method.current(2)))  # Selenium
+    config_original = win._config
+
+    def config_visible():
+        config = config_original()
+        config.headless = False
+        return config
+
+    win._config = config_visible
     pausa(3000)
 
     estado = {"fase": "config"}
@@ -334,9 +336,11 @@ def demo_gui() -> None:
 
     def inspeccionar() -> None:
         marcar("inspeccion")
-        estado["fase"] = "inspeccionando"
-        win.inspect_button.invoke()
-        root.after(800, vigilar)
+        estado["fase"] = "inspeccionado"
+        # Ya no hay paso de inspección separado: «Extraer todo» hace todo el flujo.
+        marcar("inspeccion_ok")
+        root.after(400, vigilar)
+        root.after(1500, extraer)
 
     def extraer() -> None:
         marcar("extraccion")
@@ -432,7 +436,7 @@ def ejecutar_demo(grabar: bool) -> None:
     eventos.unlink(missing_ok=True)
 
     g.paso("resultado")
-    csvs = sorted(SALIDA_GUI.glob("records-*.csv"), key=lambda p: p.stat().st_mtime)
+    csvs = sorted(SALIDA_GUI.glob("*/csv/*.csv"), key=lambda p: p.stat().st_mtime)
     destino = csvs[-1] if csvs else RAIZ / "datasets/books_toscrape.csv"
     code("-r", "-g", f"{destino}:1")
     time.sleep(2)

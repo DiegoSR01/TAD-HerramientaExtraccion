@@ -12,8 +12,9 @@ from smart_scraper.config import AcquisitionMethod, FieldRule, ScrapeConfig, loa
 from smart_scraper.extractor import _acquire_playwright, _acquire_selenium, scrape
 from smart_scraper.inspector import InspectionError, inspect_url
 from smart_scraper.selection import select_html
-from smart_scraper.storage import compare_and_store_snapshot, save_results
-from smart_scraper.transform import transform_records
+from smart_scraper.conjuntos import ConjuntoDatos
+from smart_scraper.storage import compare_and_store_snapshot, guardar_datos
+from smart_scraper.transform import transformar_conjuntos
 
 
 def test_inspection_recognizes_static_and_dynamic_sites(site):
@@ -39,6 +40,7 @@ def test_inspection_stops_for_auth_and_captcha(site):
 def test_requests_extraction_and_pagination_are_bounded(site):
     config = ScrapeConfig(
         url=f"{site}/pagination",
+        method=AcquisitionMethod.REQUESTS,
         fields=[FieldRule("title", "h2")],
         item_selector="article",
         pagination_selector="a.next",
@@ -76,13 +78,14 @@ def test_graphql_api_and_remote_table_fixtures(site):
         fields=[FieldRule("id", "id"), FieldRule("name", "name")],
     )
     assert scrape(graphql).records == [{"id": 3, "name": "Gamma"}]
-    table = scrape(ScrapeConfig(url=f"{site}/table"))
-    assert table.records == [{"SKU": "A-1", "Price": "12"}]
+    table = scrape(ScrapeConfig(url=f"{site}/table", method=AcquisitionMethod.REQUESTS))
+    assert table.records == [{"sku": "A-1", "price": "12"}]  # columnas normalizadas por fuentes.tabla_html
 
 
 def test_authorized_authentication_is_supported_without_automation(site):
     config = ScrapeConfig(
         url=f"{site}/authorized",
+        method=AcquisitionMethod.REQUESTS,
         headers={"Authorization": "Bearer local-test"},
         item_selector="article",
         fields=[FieldRule("title", "h2")],
@@ -96,12 +99,12 @@ def test_secret_query_parameters_are_rejected():
 
 
 def test_blocked_sites_and_http_errors_do_not_report_success(site, tmp_path):
-    blocked = ScrapeConfig(f"{site}/captcha")
+    blocked = ScrapeConfig(f"{site}/captcha", method=AcquisitionMethod.REQUESTS)
     with pytest.raises(RunFailure) as error:
         run_job(blocked, tmp_path / "captcha-output")
     assert "CAPTCHA" in error.value.outcome.report.error
     with pytest.raises(InspectionError) as error:
-        scrape(ScrapeConfig(f"{site}/missing"))
+        scrape(ScrapeConfig(f"{site}/missing", method=AcquisitionMethod.REQUESTS))
     assert "HTTP 404" in str(error.value)
 
 
@@ -110,20 +113,28 @@ def test_html_table_selection_and_data_lineage():
         "<table><tr><th>SKU</th><th>Price</th></tr><tr><td>A-1</td><td>12</td></tr></table>"
     )
     assert records == [{"SKU": "A-1", "Price": "12"}]
-    cleaned, lineage, execution_id = transform_records(
-        [{"name": "  Ada   Lovelace ", "email": None}, {"name": "Ada Lovelace", "email": None}],
-        [FieldRule("email", "span", required=True)],
-        "https://example.invalid",
-        "requests",
-        "test-run",
+    crudo = ConjuntoDatos(
+        "registros", "registros_html", "Prueba",
+        [{"name": "  Ada   Lovelace ", "email": None}, {"name": "Ada Lovelace", "email": None},
+         {"name": None, "email": "  "}],
+        origen_campos={"name": "h1", "email": "span"}, principal=True,
     )
-    assert execution_id == "test-run"
-    assert cleaned == [{"name": "Ada Lovelace", "email": None}]
-    assert any(item["validation_status"] == "missing_required" for item in lineage)
-    assert all(item["source_url"] == "https://example.invalid" for item in lineage)
+    resultado = transformar_conjuntos(
+        [crudo], [FieldRule("email", "span", required=True)],
+        "https://example.invalid", "requests", "test-run",
+    )
+    assert resultado.id_ejecucion == "test-run"
+    assert resultado.conjuntos[0].registros == [{"name": "Ada Lovelace", "email": None}]
+    assert resultado.calidad["duplicados_eliminados"] == 1
+    assert resultado.calidad["vacios_eliminados"] == 1
+    assert resultado.calidad["requeridos_ausentes"] == 1
+    filas = {fila["columna"]: fila for fila in resultado.linaje}
+    assert filas["name"]["origen"] == "h1" and filas["name"]["porcentaje_completo"] == 100.0
+    assert filas["email"]["registros_vacios"] == 1 and filas["email"]["requerido"] == "sí"
+    assert all(fila["url_origen"] == "https://example.invalid" for fila in resultado.linaje)
 
 
-def test_run_persists_sqlite_csv_lineage_profile_and_change_report(site, tmp_path):
+def test_run_persists_csv_lineage_profile_and_change_report(site, tmp_path):
     config = ScrapeConfig(
         url=f"{site}/static",
         method=AcquisitionMethod.REQUESTS,
@@ -136,10 +147,14 @@ def test_run_persists_sqlite_csv_lineage_profile_and_change_report(site, tmp_pat
     assert outcome.report.records_saved == 2
     assert outcome.report.changes == {"baseline_created": True}
     assert any(path.endswith(".csv") for path in outcome.report.output_paths)
-    profile = load_profile(tmp_path / "profiles", config.url)
+    assert outcome.carpeta.parent == tmp_path and outcome.carpeta.name.startswith("127_0_0_1_")
+    assert (outcome.carpeta / "csv" / "127_0_0_1_registros.csv").exists()
+    assert (outcome.carpeta / "127_0_0_1_linaje.csv").exists()
+    assert (tmp_path / ".historial_cambios.sqlite3").exists()
+    profile = load_profile(tmp_path / "perfiles", config.url)
     assert profile and profile.headers == {}
-    profile_text = (tmp_path / "profiles" / "127.0.0.1.json").read_text(encoding="utf-8")
-    assert "never-persist-this" not in profile_text
+    for ruta in (tmp_path / "perfiles" / "127.0.0.1.json", outcome.carpeta / "127_0_0_1_perfil.json"):
+        assert "never-persist-this" not in ruta.read_text(encoding="utf-8")
 
 
 def test_snapshot_detects_fields_endpoints_and_volume(tmp_path):
@@ -158,34 +173,29 @@ def test_snapshot_detects_fields_endpoints_and_volume(tmp_path):
     }
 
 
-def test_json_excel_and_sqlite_exports_include_lineage(tmp_path):
-    records, lineage, execution_id = transform_records(
-        [{"name": "Example"}],
-        [FieldRule("name", "h1", required=True)],
-        "https://example.test",
-        "requests",
-        "export-test",
+def test_todos_los_formatos_incluyen_el_linaje(tmp_path):
+    crudo = ConjuntoDatos(
+        "registros", "registros_html", "Ejemplo", [{"name": "Example"}],
+        origen_campos={"name": "h1"}, principal=True,
     )
-    json_file = save_results(
-        records, lineage, tmp_path / "json", "json", "https://example.test",
-        "requests", execution_id,
-    )[0]
-    json_data = json.loads(json_file.read_text(encoding="utf-8"))
-    assert json_data[0]["_lineage"][0]["source_url"] == "https://example.test"
-    excel_file = save_results(
-        records, lineage, tmp_path / "excel", "excel", "https://example.test",
-        "requests", execution_id,
-    )[0]
-    assert excel_file.exists()
-    sqlite_file = save_results(
-        records, lineage, tmp_path / "sqlite", "sqlite", "https://example.test",
-        "requests", execution_id,
-    )[0]
+    resultado = transformar_conjuntos(
+        [crudo], [FieldRule("name", "h1", required=True)], "https://example.test", "requests", "export-test",
+    )
+    rutas, _ = guardar_datos(
+        tmp_path, resultado.conjuntos, resultado.linaje, None,
+        "https://example.test", "requests", "export-test",
+    )
+    por_nombre = {ruta.name: ruta for ruta in rutas}
+    json_data = json.loads(por_nombre["example_datos.json"].read_text(encoding="utf-8"))
+    assert json_data["conjuntos"]["registros"]["registros"] == [{"name": "Example"}]
+    assert json_data["conjuntos"]["registros"]["origen_campos"] == {"name": "h1"}
+    assert por_nombre["example_dataset.xlsx"].exists()
     import sqlite3
+    from contextlib import closing
 
-    with sqlite3.connect(sqlite_file) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 1
-        assert connection.execute("SELECT COUNT(*) FROM lineage").fetchone()[0] == 1
+    with closing(sqlite3.connect(por_nombre["example_base_datos.sqlite"])) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM registros").fetchone()[0] == 1
+        assert connection.execute("SELECT origen FROM linaje").fetchone()[0] == "h1"
 
 
 def test_selenium_adapter_with_local_fixture_and_mocked_driver(site):

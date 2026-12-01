@@ -241,7 +241,7 @@ def _config(site):
 
 def _ejecutar(site, tmp_path, navegador, canal):
     with patch.dict("sys.modules", _selenium_simulado(navegador)), patch("smart_scraper.extractor.time.sleep"):
-        return run_job(_config(site), tmp_path, "json", canal_captcha=canal)
+        return run_job(_config(site), tmp_path, canal_captcha=canal)
 
 
 def test_captcha_resuelto_reanuda_en_el_mismo_navegador_visible(site, tmp_path):
@@ -284,7 +284,7 @@ def test_cancelar_detiene_todo_y_guarda_lo_extraido(site, tmp_path):
     assert report.status == "cancelled"
     assert report.records_saved == 1
     assert outcome.report_path.exists()
-    assert any(path.endswith(".json") and "records" in path for path in report.output_paths)
+    assert any(path.endswith("datos.json") for path in report.output_paths)
     assert navegador.quits >= 1  # el navegador se cierra al terminar
 
 

@@ -1,27 +1,28 @@
-"""Interfaz gráfica Tkinter para diagnosticar y ejecutar tareas controladas.
+"""Interfaz gráfica Tkinter: pega una URL, elige el tipo de extracción y pulsa «Extraer todo».
 
-Rol en la arquitectura: capa de presentación. Recoge la configuración del
-usuario, la convierte en ``ScrapeConfig`` y delega en ``app``. Las tareas de
-red se ejecutan en hilos secundarios para no congelar la ventana; los
-resultados y el progreso se muestran de vuelta en el hilo de Tkinter con
-``root.after``. Incluye un panel de progreso con los 9 pasos del flujo, barra
-de avance, tiempo transcurrido, escenario detectado y un registro de eventos
-con marcas de tiempo. Los encabezados autorizados se mantienen solo en
-memoria (campo enmascarado).
+Rol en la arquitectura: capa de presentación mínima. El usuario solo indica la URL
+y el tipo de extracción (automático, Requests, Selenium, Playwright o API); todo lo
+demás (selectores, campos, paginación, límites, formatos) es automático y viene de
+``config.config_extraer_todo``. Cada ejecución genera siempre CSV, Excel, JSON,
+SQLite y linaje (ver ``storage``). Las tareas de red corren en un hilo secundario
+y el progreso vuelve al hilo de Tkinter con ``root.after``. Un panel de progreso
+muestra los 9 pasos del flujo, una barra con el tiempo y un registro de eventos; al
+terminar aparece una tarjeta de resultado con botones para abrir la carpeta, el
+LEEME, el Excel y la base central.
 
 Ante un CAPTCHA (Selenium/Playwright) el hilo del scraper deja una solicitud en
 ``CanalIntervencion``; la interfaz la consulta cada 200 ms con ``root.after`` y
-muestra un aviso modal. El hilo del scraper nunca toca widgets.
-
-Selección automática: si los campos quedan vacíos, «Inspeccionar» propone el
-selector de registros, los campos y la paginación (``autoselect``) y los escribe
-en el formulario para revisarlos; «Extraer y guardar» los detecta solo si siguen
-vacíos (con Selenium/Playwright, sobre la página ya renderizada).
+muestra un aviso modal (Continuar / Omitir / Cancelar). El hilo del scraper nunca
+toca widgets. Opciones avanzadas (cerradas por defecto): carpeta de salida y
+jerarquía DOM completa.
 """
 
 from __future__ import annotations
 
-import json
+import importlib.util
+import os
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -29,11 +30,10 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .app import STEP_TITLES, RunFailure, diagnose_config, load_profile_for_url, run_job
-from .autoselect import EstructuraDetectada, detectar_estructura
-from .config import AcquisitionMethod, ScrapeConfig, format_field_rules, parse_field_rules
-from .inspector import InspectedPage
+from .app import STEP_TITLES, RunFailure, run_job
+from .config import AcquisitionMethod, ScrapeConfig, config_extraer_todo
 from .intervencion import CanalIntervencion, Decision, SolicitudCaptcha
+from .storage import etiqueta_sitio
 
 # Estado de cada paso -> (icono, color)
 STATUS_STYLE = {
@@ -47,13 +47,59 @@ HEADER_BG = "#14213d"
 ACCENT = "#1f6feb"
 PAGE_BG = "#f3f5f9"
 FONT = "Segoe UI"
+PLACEHOLDER = "Pega aquí la dirección (URL) de la página, por ejemplo https://www.ejemplo.com/datos"
+
+# Tipos de extracción con etiquetas amigables (el primero es el predeterminado).
+TIPOS_EXTRACCION = [
+    ("Automático (recomendado)", AcquisitionMethod.AUTO),
+    ("Requests (HTML estático, rápido)", AcquisitionMethod.REQUESTS),
+    ("Selenium (navegador Chrome, páginas con JavaScript)", AcquisitionMethod.SELENIUM),
+    ("Playwright (navegador Chromium)", AcquisitionMethod.PLAYWRIGHT),
+    ("API JSON (endpoint autorizado)", AcquisitionMethod.API),
+]
+ETIQUETA_SIN_PLAYWRIGHT = "Playwright (no instalado)"
+
+
+def playwright_instalado() -> bool:
+    """``True`` si el paquete ``playwright`` está instalado."""
+    try:
+        return importlib.util.find_spec("playwright") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def mensaje_amable(error: str, estado: str = "") -> str:
+    """Explica en palabras simples por qué una extracción no se completó.
+
+    Args:
+        error: texto técnico del error o del bloqueo.
+        estado: estado del informe (``bloqueada`` o ``fallida``).
+    """
+    texto = error.lower()
+    if "robots" in texto:
+        causa = "El sitio pide, mediante su archivo robots.txt, que no se extraiga esta página automáticamente."
+    elif "captcha" in texto:
+        causa = ("La página muestra un CAPTCHA (prueba de «no soy un robot»). Con Selenium o Playwright "
+                 "puedes resolverlo tú a mano cuando aparezca el aviso.")
+    elif any(c in texto for c in ("401", "autenticación", "login", "inicio de sesión", "contraseña")):
+        causa = "La página exige iniciar sesión. Esta herramienta no evade autenticación."
+    elif "403" in texto or "denegado" in texto or "access denied" in texto:
+        causa = "El sitio rechazó el acceso (HTTP 403)."
+    elif "429" in texto or "demasiadas" in texto:
+        causa = "El sitio pidió reducir la frecuencia de solicitudes (HTTP 429). Intenta más tarde."
+    elif estado == "bloqueada":
+        causa = "El sitio restringió el acceso a esta página."
+    else:
+        causa = "No se pudo completar la extracción."
+    detalle = f"\n\nDetalle: {error}" if error else ""
+    return f"{causa}{detalle}\n\nEl archivo LEEME de la carpeta de la extracción explica qué pasó."
 
 
 class ScraperWindow:
-    """Ventana principal de la aplicación.
+    """Ventana principal de la aplicación: URL, tipo de extracción y un botón.
 
-    Mantiene la última página inspeccionada para reutilizarla al ejecutar y
-    la carpeta de salida elegida por el usuario.
+    Conserva la carpeta de salida elegida (opciones avanzadas) y el resultado de
+    la última ejecución para los botones de la tarjeta de resultado.
     """
     def __init__(self, root: tk.Tk):
         """Inicializa la ventana y construye sus controles.
@@ -63,20 +109,18 @@ class ScraperWindow:
         """
         self.root = root
         self.root.title("Web Scraper Inteligente")
-        width = min(1700, max(1100, root.winfo_screenwidth() - 80))
-        height = min(960, max(700, root.winfo_screenheight() - 100))
+        width = min(1500, max(1000, root.winfo_screenwidth() - 120))
+        height = min(900, max(680, root.winfo_screenheight() - 120))
         x = max(0, (root.winfo_screenwidth() - width) // 2)
         y = max(0, (root.winfo_screenheight() - height) // 3)
         self.root.geometry(f"{width}x{height}+{x}+{y}")
-        self.root.minsize(1100, 680)
-        self.output_directory = Path.cwd() / "output"
-        self.inspected_page: InspectedPage | None = None
-        self.inspected_url = ""
-        # Última autodetección escrita en el formulario: (url, registros, campos, paginación).
-        # Si el usuario cambia de URL sin editar esos valores, se descartan y se detecta de nuevo.
-        self._auto_fill: tuple[str, str, str, str] | None = None
+        self.root.minsize(980, 640)
+        self.output_directory = Path.cwd() / "extracciones"
+        self.ultimo_outcome = None
+        self.ultima_carpeta: Path | None = None
         self._started_at = 0.0
         self._timer_running = False
+        self._placeholder_activo = False
         self._step_states = ["pending"] * len(STEP_TITLES)
         # Canal con el hilo del scraper para los avisos de CAPTCHA: el hilo
         # deja solicitudes en una cola y la interfaz las consulta con root.after.
@@ -112,150 +156,154 @@ class ScraperWindow:
 
     # --------------------------------------------------------------- construcción
     def _build(self) -> None:
-        """Crea el encabezado, el panel de configuración y el panel de progreso."""
+        """Crea el encabezado, el panel de entrada (URL, tipo, botón) y el panel de progreso."""
         header = tk.Frame(self.root, bg=HEADER_BG)
         header.pack(fill="x")
         tk.Label(header, text="Web Scraper Inteligente", bg=HEADER_BG, fg="white",
                  font=(FONT, 20, "bold")).pack(side="left", padx=20, pady=(12, 12))
-        tk.Label(header, text="Diagnóstico · Extracción responsable · Detección de cambios",
+        tk.Label(header, text="Pega una URL, elige el tipo y extrae todo",
                  bg=HEADER_BG, fg="#b8c4de", font=(FONT, 11)).pack(side="left", padx=8)
 
         body = ttk.Frame(self.root, padding=12)
         body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=5, uniform="cols")
-        body.columnconfigure(1, weight=4, uniform="cols")
+        body.columnconfigure(0, weight=4, uniform="cols")
+        body.columnconfigure(1, weight=5, uniform="cols")
         body.rowconfigure(0, weight=1)
         left = ttk.Frame(body)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         right = ttk.Frame(body)
         right.grid(row=0, column=1, sticky="nsew")
-        self._build_config(left)
+        self._build_entrada(left)
         self._build_progress(right)
 
-    def _build_config(self, parent: ttk.Frame) -> None:
-        """Panel izquierdo: configuración agrupada en secciones y botones de acción."""
+    def _build_entrada(self, parent: ttk.Frame) -> None:
+        """Panel izquierdo: URL, tipo de extracción, botón «Extraer todo» y opciones avanzadas cerradas."""
         parent.columnconfigure(0, weight=1)
+        caja = ttk.LabelFrame(parent, text=" Extracción ", padding=14)
+        caja.grid(row=0, column=0, sticky="ew")
+        caja.columnconfigure(0, weight=1)
 
-        # --- Objetivo
-        target = ttk.LabelFrame(parent, text=" 1. Objetivo ", padding=10)
-        target.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        target.columnconfigure(1, weight=1)
-        ttk.Label(target, text="URL a inspeccionar").grid(row=0, column=0, sticky="w")
-        self.url = ttk.Entry(target)
-        self.url.grid(row=0, column=1, columnspan=2, sticky="ew", padx=8, pady=4)
-        ttk.Label(target, text="Método").grid(row=1, column=0, sticky="w")
+        ttk.Label(caja, text="Dirección de la página (URL)", font=(FONT, 11, "bold")).grid(
+            row=0, column=0, sticky="w")
+        self.url = ttk.Entry(caja, font=(FONT, 11))
+        self.url.grid(row=1, column=0, sticky="ew", pady=(4, 12), ipady=4)
+        self._poner_placeholder()
+        self.url.bind("<FocusIn>", self._quitar_placeholder)
+        self.url.bind("<FocusOut>", lambda _e: self._poner_placeholder())
+        self.url.bind("<Return>", lambda _e: self._run())
+
+        ttk.Label(caja, text="Tipo de extracción", font=(FONT, 11, "bold")).grid(row=2, column=0, sticky="w")
         self.method = ttk.Combobox(
-            target, values=[method.value for method in AcquisitionMethod], state="readonly"
+            caja, values=self._etiquetas_tipos(), state="readonly", font=(FONT, 11),
         )
-        self.method.set(AcquisitionMethod.REQUESTS.value)
-        self.method.grid(row=1, column=1, sticky="ew", padx=8, pady=4)
-        self.headless = tk.BooleanVar(value=True)
-        ttk.Checkbutton(target, text="Navegador sin interfaz", variable=self.headless).grid(
-            row=1, column=2, sticky="w"
+        self.method.current(0)
+        self.method.grid(row=3, column=0, sticky="ew", pady=(4, 4))
+        self.method.bind("<<ComboboxSelected>>", self._al_elegir_tipo)
+        self.tipo_ayuda = ttk.Label(
+            caja, foreground="#4a5568", wraplength=420, justify="left",
+            text="Siempre se guardan CSV, Excel, JSON y SQLite, con el nombre del sitio en cada archivo.",
         )
+        self.tipo_ayuda.grid(row=4, column=0, sticky="w", pady=(0, 14))
 
-        # --- Selección de datos
-        selection = ttk.LabelFrame(parent, text=" 2. Selección de datos ", padding=10)
-        selection.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
-        selection.columnconfigure(1, weight=1)
-        ttk.Label(selection, text="Selector de registros (CSS; vacío = automático)").grid(
-            row=0, column=0, sticky="w"
-        )
-        self.item_selector = ttk.Entry(selection)
-        self.item_selector.grid(row=0, column=1, sticky="ew", padx=8, pady=4)
-        ttk.Label(selection, text="Ruta de lista JSON").grid(row=1, column=0, sticky="w")
-        self.json_path = ttk.Entry(selection)
-        self.json_path.grid(row=1, column=1, sticky="ew", padx=8, pady=4)
-        ttk.Label(
-            selection,
-            text="Campos (uno por línea: nombre=CSS::atributo; * requerido). "
-                 "Déjalos vacíos para detectarlos automáticamente.",
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        self.fields = tk.Text(selection, height=7, wrap="none", font=("Consolas", 10),
-                              relief="solid", borderwidth=1)
-        self.fields.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=4)
-        selection.rowconfigure(3, weight=1)
-        parent.rowconfigure(1, weight=1)
+        self.run_button = ttk.Button(caja, text="Extraer todo", style="Run.TButton", command=self._run)
+        self.run_button.grid(row=5, column=0, sticky="ew", ipady=10)
 
-        # --- Navegación y límites
-        limits = ttk.LabelFrame(parent, text=" 3. Navegación y límites ", padding=10)
-        limits.grid(row=2, column=0, sticky="ew", pady=(0, 8))
-        limits.columnconfigure(1, weight=1)
-        ttk.Label(limits, text="Selector de siguiente página (CSS)").grid(row=0, column=0, sticky="w")
-        self.pagination_selector = ttk.Entry(limits)
-        self.pagination_selector.grid(row=0, column=1, sticky="ew", padx=8, pady=4)
-        ttk.Label(limits, text="Selector botón cargar más").grid(row=1, column=0, sticky="w")
-        self.load_more_selector = ttk.Entry(limits)
-        self.load_more_selector.grid(row=1, column=1, sticky="ew", padx=8, pady=4)
-
-        settings = ttk.Frame(limits)
-        settings.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        ttk.Label(settings, text="Registros máx.").pack(side="left")
-        self.max_records = ttk.Spinbox(settings, from_=1, to=1000, width=7)
-        self.max_records.set("250")
-        self.max_records.pack(side="left", padx=(4, 12))
-        ttk.Label(settings, text="Páginas máx.").pack(side="left")
-        self.max_pages = ttk.Spinbox(settings, from_=1, to=10, width=5)
-        self.max_pages.set("1")
-        self.max_pages.pack(side="left", padx=(4, 12))
-        ttk.Label(settings, text="Scrolls (0-5)").pack(side="left")
-        self.scroll_steps = ttk.Spinbox(settings, from_=0, to=5, width=4)
-        self.scroll_steps.set("0")
-        self.scroll_steps.pack(side="left", padx=(4, 12))
-        ttk.Label(settings, text="Clics cargar más (0-5)").pack(side="left")
-        self.load_more_clicks = ttk.Spinbox(settings, from_=0, to=5, width=4)
-        self.load_more_clicks.set("0")
-        self.load_more_clicks.pack(side="left", padx=(4, 12))
-        ttk.Label(settings, text="Pausa (s)").pack(side="left")
-        self.delay = ttk.Spinbox(settings, from_=1, to=30, increment=0.5, width=5)
-        self.delay.set("1.5")
-        self.delay.pack(side="left", padx=(4, 12))
-        ttk.Label(settings, text="Espera CAPTCHA (s)").pack(side="left")
-        self.captcha_timeout = ttk.Spinbox(settings, from_=10, to=3600, increment=30, width=6)
-        self.captcha_timeout.set("300")
-        self.captcha_timeout.pack(side="left", padx=4)
-
-        # --- Seguridad y salida
-        security = ttk.LabelFrame(parent, text=" 4. Acceso autorizado y salida ", padding=10)
-        security.grid(row=3, column=0, sticky="ew", pady=(0, 8))
-        security.columnconfigure(0, weight=1)
-        ttk.Label(security, text="Encabezados autorizados (JSON; se mantienen en memoria)").grid(
-            row=0, column=0, sticky="w"
-        )
-        self.headers = tk.Entry(security, show="*", relief="solid", borderwidth=1)
-        self.headers.grid(row=1, column=0, sticky="ew", pady=4)
-        options = ttk.Frame(security)
-        options.grid(row=2, column=0, sticky="ew", pady=(4, 0))
-        self.authorized_api = tk.BooleanVar(value=False)
+        # --- Opciones avanzadas (cerradas por defecto)
+        self.avanzadas_abiertas = False
+        self.avanzadas_boton = ttk.Button(parent, text="▸ Opciones avanzadas", command=self._alternar_avanzadas)
+        self.avanzadas_boton.grid(row=1, column=0, sticky="w", pady=(10, 0))
+        self.avanzadas = ttk.Frame(parent, padding=(8, 6))
+        self.avanzadas.columnconfigure(1, weight=1)
+        ttk.Label(self.avanzadas, text="Carpeta de extracciones:").grid(row=0, column=0, sticky="w")
+        self.output_label = ttk.Label(self.avanzadas, text=str(self.output_directory), foreground="#4a5568")
+        self.output_label.grid(row=0, column=1, sticky="w", padx=8)
+        ttk.Button(self.avanzadas, text="Cambiar…", command=self._choose_directory).grid(row=0, column=2)
+        self.extraer_dom = tk.BooleanVar(value=False)
         ttk.Checkbutton(
-            options, text="Confirmo autorización del endpoint API", variable=self.authorized_api
-        ).pack(side="left")
-        ttk.Label(options, text="Formato").pack(side="left", padx=(16, 4))
-        self.format_name = ttk.Combobox(
-            options, values=["csv", "excel", "json", "sqlite", "postgresql", "mongodb"],
-            state="readonly", width=12,
-        )
-        self.format_name.set("csv")
-        self.format_name.pack(side="left")
-        ttk.Button(options, text="Carpeta…", command=self._choose_directory).pack(side="right")
-        self.output_label = ttk.Label(options, text=str(self.output_directory), foreground="#4a5568")
-        self.output_label.pack(side="right", padx=8)
+            self.avanzadas, text="Jerarquía DOM completa (un registro por elemento de la página)",
+            variable=self.extraer_dom,
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        # --- Acciones
-        actions = ttk.Frame(parent)
-        actions.grid(row=4, column=0, sticky="ew", pady=(4, 0))
-        self.inspect_button = ttk.Button(
-            actions, text="1. Inspeccionar", style="Accent.TButton", command=self._inspect
+        # --- Tarjeta de resultado (aparece al terminar)
+        self.result_frame = ttk.LabelFrame(parent, text=" Resultado ", padding=10)
+        self.result_frame.columnconfigure(0, weight=1)
+        self.result_label = tk.Label(
+            self.result_frame, text="", anchor="w", justify="left", wraplength=430,
+            bg=PAGE_BG, fg="#1f2937", font=(FONT, 10),
         )
-        self.inspect_button.pack(side="left")
-        self.run_button = ttk.Button(
-            actions, text="2. Extraer y guardar", style="Run.TButton", command=self._run
-        )
-        self.run_button.pack(side="left", padx=8)
-        ttk.Button(actions, text="Cargar perfil del sitio", command=self._load_profile).pack(side="left")
-        ttk.Button(actions, text="Limpiar selectores", command=self._clear_selectors).pack(
-            side="left", padx=(8, 0)
-        )
+        self.result_label.grid(row=0, column=0, columnspan=4, sticky="ew")
+        botones = ttk.Frame(self.result_frame)
+        botones.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        self.open_folder_button = ttk.Button(botones, text="Abrir carpeta", command=self._open_run_folder)
+        self.open_leeme_button = ttk.Button(botones, text="Abrir LEEME", command=self._open_leeme)
+        self.open_excel_button = ttk.Button(botones, text="Abrir Excel", command=self._open_excel)
+        self.open_central_button = ttk.Button(botones, text="Abrir base central", command=self._open_central)
+        for boton in (self.open_folder_button, self.open_leeme_button, self.open_excel_button,
+                      self.open_central_button):
+            boton.pack(side="left", padx=(0, 6))
+
+    # ------------------------------------------------------------ entrada de datos
+    def _etiquetas_tipos(self) -> list[str]:
+        """Etiquetas del selector (Playwright se marca si no está instalado)."""
+        return [
+            ETIQUETA_SIN_PLAYWRIGHT if metodo == AcquisitionMethod.PLAYWRIGHT and not playwright_instalado()
+            else etiqueta
+            for etiqueta, metodo in TIPOS_EXTRACCION
+        ]
+
+    def _metodo_elegido(self) -> AcquisitionMethod:
+        """Método de adquisición que corresponde a la opción elegida."""
+        return TIPOS_EXTRACCION[self.method.current()][1]
+
+    def _al_elegir_tipo(self, _evento=None) -> None:
+        """Muestra una ayuda corta del tipo elegido y avisa si Playwright no está instalado."""
+        metodo = self._metodo_elegido()
+        if metodo == AcquisitionMethod.PLAYWRIGHT and not playwright_instalado():
+            messagebox.showinfo(
+                "Playwright no instalado",
+                "Playwright no está instalado en este equipo. Instálalo con:\n\n"
+                "  pip install playwright\n  python -m playwright install chromium\n\n"
+                "Mientras tanto se usará el modo Automático.",
+            )
+            self.method.current(0)
+            metodo = AcquisitionMethod.AUTO
+        ayudas = {
+            AcquisitionMethod.AUTO: "Prueba primero Requests y cambia solo a un navegador si la página usa JavaScript.",
+            AcquisitionMethod.REQUESTS: "Rápido y ligero: sirve para páginas cuyo contenido ya viene en el HTML.",
+            AcquisitionMethod.SELENIUM: "Abre Chrome (sin ventana) para páginas que cargan datos con JavaScript.",
+            AcquisitionMethod.PLAYWRIGHT: "Abre Chromium (sin ventana) para páginas que cargan datos con JavaScript.",
+            AcquisitionMethod.API: "Solo para un endpoint JSON para el que tienes autorización.",
+        }
+        self.tipo_ayuda.configure(text=ayudas[metodo])
+
+    def _poner_placeholder(self) -> None:
+        """Muestra el texto de ayuda en gris si la URL está vacía."""
+        if not self.url.get().strip() and self.root.focus_get() is not self.url:
+            self.url.delete(0, "end")
+            self.url.insert(0, PLACEHOLDER)
+            self.url.configure(foreground="#8a94a6")
+            self._placeholder_activo = True
+
+    def _quitar_placeholder(self, _evento=None) -> None:
+        """Borra el texto de ayuda al escribir en la URL."""
+        if self._placeholder_activo:
+            self.url.delete(0, "end")
+            self.url.configure(foreground="#1f2937")
+            self._placeholder_activo = False
+
+    def _url_escrita(self) -> str:
+        """URL que escribió el usuario (vacía si solo se ve el texto de ayuda)."""
+        return "" if self._placeholder_activo else self.url.get().strip()
+
+    def _alternar_avanzadas(self) -> None:
+        """Abre o cierra la sección «Opciones avanzadas»."""
+        self.avanzadas_abiertas = not self.avanzadas_abiertas
+        if self.avanzadas_abiertas:
+            self.avanzadas.grid(row=2, column=0, sticky="ew")
+            self.avanzadas_boton.configure(text="▾ Opciones avanzadas")
+        else:
+            self.avanzadas.grid_remove()
+            self.avanzadas_boton.configure(text="▸ Opciones avanzadas")
 
     def _build_progress(self, parent: ttk.Frame) -> None:
         """Panel derecho: progreso del flujo (barra, pasos, escenario) y registro de salida."""
@@ -294,7 +342,7 @@ class ScraperWindow:
         stepper.columnconfigure(1, weight=1)
 
         self.detail_label = tk.Label(
-            panel, text="Listo. Ingresa una URL y pulsa «1. Inspeccionar».", anchor="w",
+            panel, text="Listo. Pega una URL y pulsa «Extraer todo».", anchor="w",
             justify="left", wraplength=600, bg=PAGE_BG, fg="#1f2937", font=(FONT, 10),
         )
         self.detail_label.grid(row=2, column=0, sticky="ew")
@@ -405,200 +453,139 @@ class ScraperWindow:
         self._set_busy(False)
 
     def _config(self) -> ScrapeConfig:
-        """Construye y valida un ``ScrapeConfig`` desde los controles.
+        """Construye y valida la configuración «extraer todo» desde la URL y el tipo.
 
         Returns:
-            Configuración validada.
+            Configuración validada con los valores automáticos.
 
         Raises:
-            ValueError: si algún valor numérico, campo o encabezado no es válido.
-            json.JSONDecodeError: si los encabezados no son JSON válido.
+            ValueError: si la URL no es válida o falta la confirmación de API.
         """
-        raw_headers = self.headers.get().strip()
-        headers = json.loads(raw_headers) if raw_headers else {}
-        if not isinstance(headers, dict) or any(
-            not isinstance(key, str) or not isinstance(value, str) for key, value in headers.items()
-        ):
-            raise ValueError("Los encabezados deben ser un objeto JSON de cadenas.")
-        config = ScrapeConfig(
-            url=self.url.get().strip(),
-            method=AcquisitionMethod(self.method.get()),
-            item_selector=self.item_selector.get().strip(),
-            fields=parse_field_rules(self.fields.get("1.0", "end")),
-            json_records_path=self.json_path.get().strip(),
-            pagination_selector=self.pagination_selector.get().strip(),
-            load_more_selector=self.load_more_selector.get().strip(),
-            load_more_clicks=int(self.load_more_clicks.get()),
-            max_records=int(self.max_records.get()),
-            max_pages=int(self.max_pages.get()),
-            delay_seconds=float(self.delay.get()),
-            scroll_steps=int(self.scroll_steps.get()),
-            headless=self.headless.get(),
-            captcha_timeout_seconds=int(self.captcha_timeout.get()),
-            authorized_api=self.authorized_api.get(),
-            headers=headers,
+        url = self._url_escrita()
+        if not url:
+            raise ValueError("Escribe la dirección (URL) de la página que quieres extraer.")
+        if "://" not in url:
+            url = "https://" + url
+        metodo = self._metodo_elegido()
+        autorizado = False
+        if metodo == AcquisitionMethod.API:
+            autorizado = messagebox.askyesno(
+                "Endpoint API autorizado",
+                "El tipo «API JSON» consulta directamente un endpoint.\n\n"
+                "¿Confirmas que tienes autorización para usar este endpoint?",
+            )
+            if not autorizado:
+                raise ValueError("Sin confirmar la autorización no se consulta un endpoint API.")
+        return config_extraer_todo(
+            url, metodo, authorized_api=autorizado, extraer_dom=self.extraer_dom.get(),
         )
-        config.validate()
-        return config
-
-    def _inspect(self) -> None:
-        """Botón "Inspeccionar": ejecuta los pasos 1 a 3 en un hilo aparte.
-
-        Guarda la inspección para reutilizarla en la ejecución y muestra el
-        diagnóstico (incluidas advertencias de CAPTCHA, autenticación o bloqueo).
-        """
-        self._discard_stale_detection()
-        try:
-            config = self._config()
-        except (ValueError, json.JSONDecodeError) as exc:
-            messagebox.showerror("Configuración no válida", str(exc))
-            return
-        self._start_task(f"inspección de {config.url}")
-
-        def worker() -> None:
-            try:
-                page = diagnose_config(
-                    config, progress=self._progress_callback, intervencion_disponible=True
-                )
-                self.inspected_page = page
-                self.inspected_url = config.url
-                display = json.dumps(page.report.to_dict(), indent=2, ensure_ascii=False)
-                self.root.after(0, self._append, display)
-                if config.method != AcquisitionMethod.API and not config.fields and not page.report.blocked:
-                    estructura = detectar_estructura(page.body, config.item_selector)
-                    self.root.after(0, self._fill_detected, estructura, config.method, config.url)
-            except Exception as exc:
-                self.root.after(0, self._log, f"Inspección fallida: {exc}", "error")
-            finally:
-                self.root.after(0, self._finish_task)
-
-        threading.Thread(target=worker, daemon=True).start()
 
     def _run(self) -> None:
-        """Botón "Extraer y guardar": ejecuta ``run_job`` (9 pasos) en un hilo aparte.
+        """Botón «Extraer todo» (o Enter): ejecuta ``run_job`` (9 pasos) en un hilo aparte.
 
-        Reutiliza la inspección previa si la URL no cambió. Ante ``RunFailure``
-        (incluidas paradas por CAPTCHA/401/403/429) muestra el informe con el error.
+        Ante ``RunFailure`` (robots.txt, CAPTCHA, 401/403/429, login) muestra un mensaje
+        amable y el informe con el error.
         """
-        self._discard_stale_detection()
+        if str(self.run_button.cget("state")) == "disabled":
+            return
         try:
             config = self._config()
-        except (ValueError, json.JSONDecodeError) as exc:
-            messagebox.showerror("Configuración no válida", str(exc))
+        except ValueError as exc:
+            messagebox.showerror("No se puede extraer", self._mensaje_url(exc))
             return
-        cached = self.inspected_page if self.inspected_url == config.url else None
-        self._start_task(f"extracción de {config.url}")
+        self.result_frame.grid_remove()
+        self._start_task(f"extracción de {config.url} ({etiqueta_sitio(config.url)})")
 
         def worker() -> None:
             try:
                 outcome = run_job(
-                    config, self.output_directory, self.format_name.get(), cached,
+                    config, self.output_directory,
                     progress=self._progress_callback,
                     canal_captcha=self.canal_captcha,
                 )
-                display = json.dumps(outcome.report.to_dict(), indent=2, ensure_ascii=False)
-                self.root.after(0, self._append, display)
+                self.root.after(0, self._show_outcome, outcome)
             except RunFailure as exc:
-                self.root.after(
-                    0, self._append,
-                    json.dumps(exc.outcome.report.to_dict(), indent=2, ensure_ascii=False),
-                )
+                self.root.after(0, self._show_outcome, exc.outcome)
             except Exception as exc:
                 self.root.after(0, self._log, f"Error: {exc}", "error")
+                self.root.after(0, lambda: messagebox.showerror(
+                    "No se pudo extraer", mensaje_amable(str(exc), "fallida")))
             finally:
                 self.root.after(0, self._finish_task)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _selector_values(self) -> tuple[str, str, str]:
-        """Valores actuales de registros, campos y paginación (sin espacios sobrantes)."""
-        return (
-            self.item_selector.get().strip(),
-            self.fields.get("1.0", "end").strip(),
-            self.pagination_selector.get().strip(),
-        )
+    @staticmethod
+    def _mensaje_url(error: Exception) -> str:
+        """Mensaje claro para una URL o configuración no válida."""
+        texto = str(error)
+        if "http" in texto.lower() and "host" in texto.lower():
+            return ("La dirección no es válida. Debe empezar con http:// o https:// y tener un sitio, "
+                    "por ejemplo https://www.ejemplo.com/datos")
+        return texto
 
-    def _clear_selectors(self) -> None:
-        """Botón "Limpiar selectores": vacía registros, campos y paginación."""
-        self.item_selector.delete(0, "end")
-        self.fields.delete("1.0", "end")
-        self.pagination_selector.delete(0, "end")
-        self._auto_fill = None
+    def _show_outcome(self, outcome) -> None:
+        """Muestra la tarjeta de resultado y el detalle en el registro; avisa si hubo bloqueo."""
+        report = outcome.report
+        self.ultimo_outcome = outcome
+        self.ultima_carpeta = outcome.carpeta
+        ok = report.status in {"completed", "cancelled"}
+        principal = report.principal()
+        self._log(f"Estado: {report.estado}" + (f" — {report.error}" if report.error else ""), "done" if ok else "error")
+        for item in report.files:
+            self._log(f"  {item['archivo']}: {item.get('tipo', '')}", "running")
+        for aviso in report.warnings:
+            self._log(f"Aviso: {aviso}", "blocked")
+        lineas = [
+            f"Sitio: {report.etiqueta}  ({report.source_url})",
+            f"Estado: {report.estado}",
+        ]
+        if principal:
+            lineas.append(f"Conjunto principal: {principal['nombre']} — {principal['registros']} registros, "
+                          f"{len(principal['columnas'])} columnas")
+            lineas.append(f"Conjuntos de datos: {len(report.conjuntos)}; páginas visitadas: {report.pages_visited}")
+        if outcome.carpeta:
+            lineas.append(f"Carpeta: {outcome.carpeta}")
+        self.result_label.configure(text="\n".join(lineas), fg="#14532d" if ok else "#b45309")
+        hay_datos = bool(principal) and ok
+        for boton, activo in (
+            (self.open_folder_button, bool(outcome.carpeta)), (self.open_leeme_button, bool(outcome.carpeta)),
+            (self.open_excel_button, hay_datos), (self.open_central_button, bool(outcome.carpeta)),
+        ):
+            boton.configure(state="normal" if activo else "disabled")
+        self.result_frame.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        self._log("Resultado: " + " | ".join(lineas), "done" if ok else "blocked")
+        if not ok:
+            messagebox.showwarning("Extracción no completada", mensaje_amable(report.error, report.estado))
 
-    def _discard_stale_detection(self) -> None:
-        """Borra la autodetección de otra URL si el usuario no la editó.
-
-        Evita que los selectores detectados para una página se reutilicen al
-        cambiar de URL: se vacían y se vuelven a detectar con la página nueva.
-        """
-        if self._auto_fill is None:
+    def _open_path(self, path: Path | None) -> None:
+        """Abre un archivo o carpeta con el programa predeterminado del sistema."""
+        if path is None or not path.exists():
+            messagebox.showinfo("Abrir", "Ese archivo no existe en esta extracción.")
             return
-        url, *detectado = self._auto_fill
-        if url == self.url.get().strip():
-            return
-        item, campos, paginacion = self._selector_values()
-        if (item, campos) != tuple(detectado[:2]):
-            self._log(
-                f"Cambiaste la URL, pero se conservan los selectores que editaste a mano "
-                f"(detectados para {url}). Usa «Limpiar selectores» para detectar de nuevo.",
-                "blocked",
-            )
-            self._auto_fill = None
-            return
-        self.item_selector.delete(0, "end")
-        self.fields.delete("1.0", "end")
-        if paginacion == detectado[2]:
-            self.pagination_selector.delete(0, "end")
-        self._auto_fill = None
-        self._log(f"Nueva URL: se descartan los selectores detectados para {url}.", "running")
-
-    def _fill_detected(
-        self, estructura: EstructuraDetectada | None, method: AcquisitionMethod, url: str = ""
-    ) -> None:
-        """Escribe en el formulario los selectores detectados automáticamente (hilo de Tkinter)."""
-        if estructura is None:
-            extra = (
-                " Con Selenium/Playwright se intentará de nuevo sobre la página renderizada."
-                if method in {AcquisitionMethod.SELENIUM, AcquisitionMethod.PLAYWRIGHT}
-                else " Si la página usa JavaScript, prueba el método selenium."
-            )
-            self._log("Selección automática: no se encontraron registros repetidos en el HTML." + extra, "blocked")
-            return
-        self.item_selector.delete(0, "end")
-        self.item_selector.insert(0, estructura.item_selector)
-        self.fields.delete("1.0", "end")
-        self.fields.insert("1.0", format_field_rules(estructura.fields))
-        if estructura.pagination_selector and not self.pagination_selector.get().strip():
-            self.pagination_selector.insert(0, estructura.pagination_selector)
-        self._auto_fill = (url, *self._selector_values())
-        self._log(estructura.resumen() + ". Revisa o edita los campos antes de extraer.", "done")
-
-    def _load_profile(self) -> None:
-        """Carga el perfil guardado del host y rellena los controles.
-
-        Credenciales y autorización API no se restauran; deben ingresarse de nuevo.
-        """
         try:
-            config = load_profile_for_url(self.output_directory / "profiles", self.url.get().strip())
-            if config is None:
-                messagebox.showinfo("Perfil", "No hay un perfil guardado para este host.")
-                return
-            self.method.set(config.method.value)
-            self.item_selector.delete(0, "end")
-            self.item_selector.insert(0, config.item_selector)
-            self.json_path.delete(0, "end")
-            self.json_path.insert(0, config.json_records_path)
-            self.fields.delete("1.0", "end")
-            self.fields.insert("1.0", format_field_rules(config.fields))
-            self.pagination_selector.delete(0, "end")
-            self.pagination_selector.insert(0, config.pagination_selector)
-            self.load_more_selector.delete(0, "end")
-            self.load_more_selector.insert(0, config.load_more_selector)
-            self.load_more_clicks.set(str(config.load_more_clicks))
-            self.captcha_timeout.set(str(config.captcha_timeout_seconds))
-            self._show("Perfil cargado. Las credenciales y la autorización API deben ingresarse de nuevo.")
-        except Exception as exc:
-            messagebox.showerror("Perfil", str(exc))
+            if sys.platform.startswith("win"):
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+        except OSError as exc:
+            messagebox.showerror("Abrir", f"No se pudo abrir {path}: {exc}")
+
+    def _open_run_folder(self) -> None:
+        """Botón «Abrir carpeta»."""
+        self._open_path(self.ultima_carpeta)
+
+    def _open_leeme(self) -> None:
+        """Botón «Abrir LEEME»: el reporte legible de la última extracción."""
+        self._open_path(self.ultimo_outcome.leeme_path if self.ultimo_outcome else None)
+
+    def _open_excel(self) -> None:
+        """Botón «Abrir Excel»: el dataset de la última extracción."""
+        self._open_path(self.ultimo_outcome.excel_path if self.ultimo_outcome else None)
+
+    def _open_central(self) -> None:
+        """Botón «Abrir base central»: ``extracciones.sqlite`` (o su carpeta si no hay visor asociado)."""
+        self._open_path(self.ultimo_outcome.base_central_path if self.ultimo_outcome else None)
 
     # ------------------------------------------------------- CAPTCHA (intervención)
     def _poll_captcha(self) -> None:
@@ -667,32 +654,16 @@ class ScraperWindow:
         dialog.lift()
 
     def _choose_directory(self) -> None:
-        """Permite elegir la carpeta de salida y descarta la inspección en caché."""
+        """Permite elegir la carpeta base de las extracciones."""
         selected = filedialog.askdirectory(initialdir=self.output_directory)
         if selected:
             self.output_directory = Path(selected)
             self.output_label.configure(text=selected)
-            self.inspected_page = None
 
     def _set_busy(self, busy: bool) -> None:
-        """Habilita o deshabilita los botones de acción mientras hay una tarea en curso."""
-        state = "disabled" if busy else "normal"
-        self.inspect_button.configure(state=state)
-        self.run_button.configure(state=state)
-
-    def _append(self, text: str) -> None:
-        """Añade ``text`` al final del panel de salida (de solo lectura)."""
-        self.output.configure(state="normal")
-        self.output.insert("end", text + "\n")
-        self.output.see("end")
-        self.output.configure(state="disabled")
-
-    def _show(self, text: str) -> None:
-        """Reemplaza el contenido del panel de salida (de solo lectura) con ``text``."""
-        self.output.configure(state="normal")
-        self.output.delete("1.0", "end")
-        self.output.insert("1.0", text)
-        self.output.configure(state="disabled")
+        """Habilita o deshabilita el botón y el selector mientras hay una tarea en curso."""
+        self.run_button.configure(state="disabled" if busy else "normal")
+        self.method.configure(state="disabled" if busy else "readonly")
 
 
 def main() -> None:

@@ -57,119 +57,95 @@ También se puede usar:
 python -m smart_scraper
 ```
 
-La ventana permite inspeccionar, configurar y ejecutar tareas, y muestra un panel de progreso con los 9 pasos del flujo, la barra con tiempo transcurrido, el escenario detectado con la estrategia recomendada (INCIDENCIA en naranja si se bloquea) y un log con marcas de tiempo. El directorio inicial de resultados es `output` dentro de la carpeta actual; puede cambiarse desde el botón **Carpeta…**.
+La ventana pide solo dos cosas: la **URL** y el **tipo de extracción**. Un botón grande, **Extraer todo** (o la tecla Enter en el campo de la URL), hace el resto. A la derecha, un panel de progreso muestra los 9 pasos del flujo, una barra con el tiempo transcurrido, el escenario detectado con la estrategia recomendada (INCIDENCIA en naranja si se bloquea) y un log con marcas de tiempo. Al terminar aparece una **tarjeta de resultado** (sitio, estado, conjunto principal con su número de registros y carpeta) con los botones **Abrir carpeta**, **Abrir LEEME**, **Abrir Excel** y **Abrir base central**.
 
 ## 4. Flujo de uso
 
-### 4.1 Inspeccionar
+### 4.1 Los dos datos que se piden
 
-1. Escribe una URL que comience con `http://` o `https://`.
-2. Deja `requests` seleccionado para una inspección normal; pulsa **1. Inspeccionar**.
-3. Revisa el resumen que muestra el estado HTTP, el título, las señales de JavaScript, formularios, posibles APIs, paginación, carga bajo demanda y restricciones.
+1. **URL:** escribe o pega una dirección `http://` o `https://` (si omites el esquema se usa `https://`). Una URL no válida muestra un mensaje en español, sin ejecutar nada.
+2. **Tipo de extracción** (predeterminado: *Automático (recomendado)*):
 
-El diagnóstico usa HTML y pistas estáticas. No captura de manera exhaustiva la red del navegador ni puede decidir si el uso es legal. Sus resultados son indicios, no garantías.
-
-### 4.2 Configurar campos HTML
-
-En **Selector de registros (CSS)** indica el selector común de cada registro, por ejemplo `article.product`. Define un campo por línea en el área de campos:
-
-```text
-nombre=h2.product-title
-enlace=a.product-link::href
-precio=.price
-```
-
-El formato es `nombre=selector`. El sufijo `*` marca que el valor se considera requerido:
-
-```text
-nombre*=h2.product-title
-```
-
-Algunos selectores CSS útiles:
-
-- `.tarjeta`: elementos con clase `tarjeta`.
-- `article.product`: artículos con clase `product`.
-- `a.resultado::href`: atributo `href` del primer enlace seleccionado dentro de cada registro.
-- `img::src`: atributo `src` de una imagen.
-
-Los selectores de campo se evalúan dentro de cada registro si se indicó un selector de registros; si este se deja vacío, se evalúan sobre el documento completo. Si no se indican campos, la aplicación intenta extraer la primera tabla HTML; si no hay tabla, usa el título y los encabezados `h1`/`h2` como muestra básica. Para resultados reutilizables se recomienda definir explícitamente los campos.
-
-### 4.3 Elegir el método
-
-| Método | Cuándo usarlo | Consideraciones |
+| Tipo | Cuándo usarlo | Consideraciones |
 |---|---|---|
-| `requests` | El HTML de respuesta contiene los datos | Usa Requests y BeautifulSoup; no ejecuta JavaScript |
-| `selenium` | El contenido requiere renderizado con navegador | Requiere Chrome; scroll y clics opcionales están acotados |
-| `playwright` | Se prefiere navegador Playwright | Requiere instalar el extra y Chromium |
-| `api` | Se cuenta con un endpoint JSON cuyo uso está autorizado | Marca la casilla de autorización y define campos JSON |
+| Automático | Casi siempre | Empieza con Requests y cambia solo a Selenium o Playwright (el que esté instalado) si la página se genera con JavaScript o hay un CAPTCHA que una persona puede resolver; con navegador aplica 3 desplazamientos para cargar contenido diferido |
+| Requests | El HTML de respuesta ya contiene los datos | Rápido y ligero; no ejecuta JavaScript |
+| Selenium | El contenido se genera con JavaScript | Requiere Chrome; headless, y se relanza visible si hay un CAPTCHA |
+| Playwright | Igual que Selenium, con Chromium | Se muestra como «no instalado» si el paquete falta |
+| API JSON | Endpoint JSON del que tienes autorización | La interfaz pide una confirmación única de autorización |
 
-Para API se puede indicar una ruta de lista, por ejemplo `items` o `data.results`. En cada campo, usa una ruta JSON separada por puntos, como `product.name`. La aplicación solo admite el endpoint que se proporciona; no descubre exhaustivamente ni monitorea el tráfico de red de una aplicación.
+3. Pulsa **Extraer todo**.
 
-### 4.4 Paginación y contenido bajo demanda
+No hay que elegir selectores, campos, paginación, límites ni formato. La interfaz construye la configuración con `config.config_extraer_todo`: selección automática de registros y campos, seguimiento de la paginación detectada hasta **5 páginas** del mismo host, hasta **1000 registros**, pausa de **1,5 s**, tiempo límite de **20 s** y, con Selenium/Playwright, **3 desplazamientos** y navegador sin ventana.
 
-- **Selector de siguiente página (CSS):** selector del enlace/botón que contiene el `href` de la página siguiente. El scraper sigue solamente enlaces del mismo host, respeta el máximo de páginas y la pausa mínima de un segundo.
-- **Selector botón cargar más:** selector CSS del botón que ya identificaste. Los clics solo se habilitan con Selenium o Playwright, y el límite configurable es de cero a cinco.
-- **Scrolls:** número de desplazamientos del navegador, de cero a cinco.
-- **Pausa:** intervalo entre páginas, desde un segundo. No es una herramienta para aumentar la velocidad; usa pausas mayores cuando el sitio lo requiera.
+**Opciones avanzadas** (sección cerrada por defecto): carpeta base de las extracciones y casilla **Jerarquía DOM completa** (un registro por elemento de la página).
 
-Un selector incorrecto puede dar cero resultados, hacer que se repita contenido o no detectar el botón. Revisa el resultado y el informe antes de reutilizar un perfil.
+Si la extracción se bloquea (robots.txt, CAPTCHA con Requests/API, login, HTTP 401/403/429), la interfaz muestra un mensaje en español que explica qué ocurrió, y el LEEME de la carpeta da el detalle. No se evade ninguna restricción.
 
-### 4.5 Autorización y credenciales
+### 4.2 CAPTCHA
 
-Para un endpoint API, activa **Confirmo autorización del endpoint API** solo cuando hayas comprobado que su uso está permitido. La aplicación no automatiza inicios de sesión ni evade controles.
+Con Selenium/Playwright (o Automático, que cambia a navegador) la extracción se pausa y aparece un aviso con **Continuar**, **Omitir esta página** y **Cancelar extracción**; una persona resuelve el CAPTCHA en el navegador visible. Con Requests o API un CAPTCHA detiene la ejecución.
 
-Si recibiste autorización para usar encabezados, ingrésalos como un objeto JSON de cadenas en el campo correspondiente; el campo oculta visualmente el texto. Ejemplo ilustrativo:
+### 4.3 Autorización y credenciales
 
-```json
-{"Authorization": "Bearer TOKEN_AUTORIZADO"}
+Para el tipo API la interfaz pregunta una vez si tienes autorización para el endpoint. Desde código, `ScrapeConfig.headers` admite encabezados autorizados que se mantienen solo en memoria y nunca se escriben en perfiles ni informes; no los guardes en archivos versionados. Una respuesta pública no equivale a autorización: revisa términos de uso, `robots.txt`, privacidad y límites del servicio.
+
+### 4.4 Límites de seguridad (se mantienen siempre)
+
+- Respuesta HTML de hasta 2 MB; hasta 1.000 registros; hasta 10 páginas; hasta 5 desplazamientos y 5 clics de «cargar más» (solo por código).
+- Tiempo límite HTTP de 1 a 30 s y pausa mínima de 1 s entre páginas.
+- `robots.txt`, respuestas 401/403/429 y formularios de login detienen la ejecución; el CAPTCHA se pausa para intervención humana.
+
+Si necesitas afinar selectores, campos, paginación o límites, usa la API de Python (`ScrapeConfig` y `run_job`), no la interfaz.
+
+## 5. Qué genera cada extracción
+
+Cada ejecución crea su propia carpeta `extracciones/<sitio>_<AAAA-MM-DD>_<HHMM>/` (con sufijo `_2`, `_3`... si ya existe) y **siempre genera todos los formatos**; no hay selector de formato. La etiqueta `<sitio>` sale del host de la URL (`storage.etiqueta_sitio`): sin `www.`/`m.` ni sufijo público (`.com`, `.org.mx`, `.co.uk`...), y con el subdominio detrás si lo hay: `www.youtube.com` → `youtube`, `data.worldbank.org` → `worldbank_data`, `books.toscrape.com` → `toscrape_books`, `127.0.0.1:8765` → `127_0_0_1`. Todos los archivos llevan ese prefijo para que se identifiquen solos aunque se copien a otra carpeta.
+
 ```
-
-No uses ese ejemplo literalmente. No pongas tokens en la URL, perfiles, archivos versionados o reportes. Los perfiles no guardan encabezados y al cargarlos debes confirmar de nuevo el permiso para el método API.
-
-### 4.6 Límites de extracción
-
-La configuración impone estos máximos por tarea:
-
-- Respuesta HTML de hasta 2 MB.
-- 1.000 registros.
-- 10 páginas.
-- 5 desplazamientos.
-- 5 clics de botón de carga.
-- Timeout HTTP entre 1 y 30 segundos.
-- Pausa de al menos 1 segundo.
-
-Usa límites pequeños y una sola ejecución manual al validar selectores. No lances rastreos masivos ni ejecuciones repetitivas sobre servicios públicos.
-
-## 5. Resultados y archivos generados
-
-Al completar una ejecución, la carpeta elegida puede contener:
+extracciones/
+  extracciones.sqlite              base central: todas las ejecuciones de todos los sitios
+  indice_extracciones.csv          una fila por ejecución
+  perfiles/<host>.json             perfiles por sitio
+  redalyc_2026-12-01_1430/
+    redalyc_LEEME.md               reporte legible: empieza aquí (lista y explica cada archivo)
+    redalyc_dataset.xlsx           Datos en Excel: hoja «resumen», una hoja por conjunto y «linaje»
+    redalyc_datos.json             Datos en JSON
+    redalyc_base_datos.sqlite      Base de datos SQLite de esta extracción
+    redalyc_linaje.csv             Linaje por columna
+    redalyc_reporte.json           Reporte técnico, claves en español
+    redalyc_perfil.json            Configuración usada (sin credenciales)
+    redalyc_ejecucion.log          Registro de esa ejecución
+    csv/
+      redalyc_api_getarticles.csv  un CSV por conjunto (UTF-8 con BOM)
+      redalyc_enlaces.csv ...
+```
 
 | Archivo | Contenido |
 |---|---|
-| `records-<id>.csv` | Filas limpias, con codificación compatible con Excel |
-| `lineage-<id>.csv` | Linaje por registro/campo |
-| `records-<id>.xlsx` | Hojas `records` y `lineage`; requiere `openpyxl` |
-| `records-<id>.json` | Datos y linaje incluido en cada registro |
-| `scraper.sqlite3` | Tablas SQLite `records`, `lineage` y snapshots |
-| `.scraper_history.sqlite3` | Snapshots de comparación si el destino no es SQLite |
-| `profiles/<host>.json` | Perfil técnico sin encabezados ni confirmación de autorización |
-| `report-<id>.json` | Estado, diagnóstico, conteos, cambios, advertencias y rutas |
-| `smart_scraper.log` | Eventos de ejecución y errores |
+| `<sitio>_LEEME.md` | Tabla «Archivos de esta extracción» (qué es cada uno), conjunto principal, columnas con su origen y % completo, vista previa, calidad, diagnóstico, cambios y avisos |
+| `<sitio>_dataset.xlsx` | Hoja `resumen` primero, una hoja por conjunto (el principal primero) y `linaje`; encabezado en negrita y congelado, autofiltro y anchos razonables (requiere `openpyxl`) |
+| `<sitio>_datos.json` | `{sitio, url, fecha, conjuntos: {nombre: {descripcion, tipo, origen_campos, registros}}}` |
+| `<sitio>_base_datos.sqlite` | Una tabla por conjunto con columnas `INTEGER`/`REAL` cuando toda la columna es numérica (si no, `TEXT`), más las tablas `linaje`, `ejecucion` (clave/valor) y `conjuntos` (catálogo) |
+| `csv/<sitio>_<conjunto>.csv` | Un archivo por conjunto de datos; la columna `archivo` del linaje apunta a estas rutas |
+| `<sitio>_linaje.csv` | Linaje por columna |
+| `<sitio>_reporte.json` | Mismo reporte del LEEME, estructurado (`id_ejecucion`, `estado`, `conjuntos`, `calidad`, `diagnostico`, `cambios`, `avisos`, `archivos`, `archivos_clave`...) |
+| `<sitio>_perfil.json` | Configuración usada, sin encabezados ni confirmación de autorización |
+| `<sitio>_ejecucion.log` | Registro técnico de esa ejecución únicamente |
 
-En SQLite, cada fila contiene la URL fuente, método, fecha/hora de adquisición e identificador de ejecución. El linaje registra cada campo, valor, estado de validación y transformaciones. En CSV/Excel el linaje se guarda en archivo u hoja separada; en JSON acompaña cada fila.
+La base central `extracciones.sqlite` (tablas `ejecuciones`, `conjuntos`, `registros` con los datos en JSON y `linaje`; vistas `v_ultimas_ejecuciones`, `v_registros_principales` y `v_ultima_por_sitio`) la escribe `base_central.registrar_en_base_central` desde `run_job` para cualquier estado. `indice_extracciones.csv` tiene `fecha_hora`, `carpeta`, `sitio`, `url`, `metodo`, `estado`, `conjuntos`, `registros_principal` y `archivo_principal`. `.historial_cambios.sqlite3` guarda el historial para comparar con la ejecución anterior del mismo host, sobre el conjunto principal.
 
-Los perfiles y snapshots son locales al directorio de salida. Para reutilizar perfiles, conserva esa carpeta; el botón **Cargar perfil del sitio** busca el perfil según el host de la URL actual.
+**Cómo leer `<sitio>_linaje.csv`:** una fila por columna de cada conjunto. `conjunto` y `columna` la identifican; `archivo` indica el CSV donde se guardó; `origen` es el selector CSS (con `::atributo` si se leyó un atributo), la ruta JSON o la meta etiqueta de la que salió; `url_origen`, `metodo` y `fecha_extraccion` dicen de dónde, cómo y cuándo; `registros_con_valor`, `registros_vacios` y `porcentaje_completo` miden qué tan llena está; `ejemplo_valor` es el primer valor no vacío (máx. 80 caracteres); `requerido`, `transformaciones` e `id_ejecucion` completan la fila.
 
-### PostgreSQL y MongoDB (opcional)
+Las ejecuciones bloqueadas o fallidas solo escriben `<sitio>_LEEME.md`, `<sitio>_reporte.json` y `<sitio>_ejecucion.log`. Las canceladas ante un CAPTCHA guardan todo lo extraído. Para reutilizar perfiles e historial, conserva la carpeta base completa.
 
-Instala el driver elegido y configura la cadena de conexión fuera del código:
+### PostgreSQL y MongoDB (automáticos y opcionales)
+
+No hay que elegirlos: si la variable de entorno está definida y el driver instalado, además de todo lo anterior se guarda el conjunto principal y el linaje; si no, se omiten en silencio. Si la variable existe pero falla la conexión o falta el driver, el LEEME lo anota como aviso.
 
 ```powershell
 python -m pip install -e ".[postgres]"
 $env:SCRAPER_POSTGRES_DSN = "cadena-de-conexion-autorizada"
-```
-
-```powershell
 python -m pip install -e ".[mongodb]"
 $env:SCRAPER_MONGODB_URI = "cadena-de-conexion-autorizada"
 ```
@@ -220,7 +196,7 @@ Ejecuta la suite:
 python -m pytest -q
 ```
 
-Las pruebas levantan un servidor HTTP local, cubriendo HTML estático/dinámico, API JSON/GraphQL, tabla, paginación, botón de carga, autenticación autorizada de prueba, 401/403, CAPTCHA, linaje y exportaciones. Selenium y Playwright se prueban con adaptadores simulados; no es una prueba de navegador real. La última validación del proyecto completó **32 pruebas** (14 de integración y 18 de progreso, clasificador de escenarios y detección de cambios), además de compilación de módulos e importación de la GUI.
+Las pruebas levantan un servidor HTTP local, cubriendo HTML estático/dinámico, API JSON/GraphQL, tabla, paginación, botón de carga, autenticación autorizada de prueba, 401/403, CAPTCHA, linaje y exportaciones. En la suite, Selenium y Playwright se prueban con adaptadores simulados. Aparte, el 2026-12-01 se validó en vivo con navegador real: con Playwright, books.toscrape (100 libros en 5 páginas), redalyc (APIs JSON capturadas del tráfico) y World Bank (8 tarjetas de programas); con Automático/Selenium, los mismos tres sitios. La última validación del proyecto completó **155 pruebas**, que incluyen carpetas y archivos con nombre del sitio, todos los formatos (Excel, JSON, SQLite tipada, CSV), base central, pausa por CAPTCHA, selección automática y una prueba de humo de la interfaz mínima (se omite si no hay pantalla).
 
 Para comprobar sintaxis manualmente:
 
@@ -253,12 +229,11 @@ Estos resultados son observaciones puntuales, pueden cambiar y no certifican via
 | Tkinter no está disponible | Usa una distribución de Python para Windows que incluya Tcl/Tk |
 | Selenium no inicia Chrome | Instala/actualiza Chrome, verifica acceso de Selenium Manager al driver y prueba primero un sitio autorizado simple |
 | Playwright no encuentra Chromium | Ejecuta `python -m playwright install chromium` en el mismo entorno |
-| Cero filas exportadas | Revisa el selector de registros, los selectores de campos y el HTML entregado en el diagnóstico |
-| Error de ruta JSON | Confirma que la ruta de registros apunta a una lista/objeto y que las rutas de campo concuerdan con la respuesta |
+| Cero filas o pocos datos | Prueba el tipo Selenium (si la página usa JavaScript) y revisa en el LEEME la sección «Diagnóstico del sitio» y los avisos; la selección automática deja sus selectores en `<sitio>_perfil.json` |
 | HTTP 401, 403, 429 o CAPTCHA | Detén la ejecución; consulta al responsable del servicio y usa únicamente acceso aprobado |
 | Error TLS/certificado | Verifica el dominio y su certificado con el responsable; nunca desactives la validación para forzar la solicitud |
 | Falla de PostgreSQL/MongoDB | Comprueba el extra instalado, la variable de entorno, la conectividad y los permisos de la base |
-| El perfil API no ejecuta | Vuelve a confirmar en la interfaz la autorización del endpoint |
+| El tipo API no ejecuta | Confirma en el diálogo de la interfaz que tienes autorización para el endpoint |
 
 El informe y el log de cada ejecución están en la carpeta de resultados y contienen el error correspondiente cuando una tarea falla.
 
@@ -268,7 +243,7 @@ El informe y el log de cada ejecución están en la carpeta de resultados y cont
 - No existe captura exhaustiva de XHR/Fetch/red, inferencia automática confiable de selectores ni resolución de CAPTCHA.
 - La GUI no automatiza login/cookies. La autorización se limita a encabezados que el operador ya esté autorizado a utilizar.
 - La compatibilidad con una URL no significa que el sitio permita extraer datos.
-- No se ha certificado extracción real con Selenium o Playwright sobre los cinco sitios externos.
+- La extracción real con Selenium y Playwright se validó en books.toscrape, redalyc y World Bank; el resto de sitios externos no se ha certificado.
 - Los archivos de ejemplo son datos sintéticos, no resultados extraídos de los sitios nombrados.
 - No se incluye un archivo de licencia de software; no asumas permisos de redistribución o uso distintos de los que autorice el titular del repositorio.
 

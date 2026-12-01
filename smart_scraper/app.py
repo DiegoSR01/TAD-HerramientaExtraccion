@@ -3,8 +3,10 @@
 Rol en la arquitectura: capa coordinadora que une los siete módulos. Ejecuta
 en orden inspección (``inspector``), adquisición (``extractor``), transformación
 (``transform``), almacenamiento (``storage``) y monitoreo (``monitoring``),
-y registra siempre un informe, incluso cuando la ejecución falla o es bloqueada
-por una restricción de acceso (CAPTCHA, 401, 403, 429).
+guarda cada ejecución en su propia carpeta autodescriptiva (``<sitio>_<fecha>_<hhmm>``)
+con **todos** los formatos (CSV, Excel, JSON, SQLite, linaje) y registra siempre un
+reporte (``<sitio>_LEEME.md`` y ``<sitio>_reporte.json``), incluso cuando la ejecución
+falla o es bloqueada por una restricción de acceso (CAPTCHA, 401, 403, 429).
 
 El flujo se informa en nueve pasos mediante un callback opcional ``progress``
 (ver ``STEP_TITLES``), pensado para mostrar el avance en la interfaz gráfica.
@@ -12,19 +14,33 @@ El flujo se informa en nueve pasos mediante un callback opcional ``progress``
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+import shutil
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from .config import AcquisitionMethod, ScrapeConfig, format_field_rules, save_profile
+from .config import AcquisitionMethod, FieldRule, ScrapeConfig, format_field_rules, save_profile
+from .base_central import NOMBRE_BASE_CENTRAL, registrar_en_base_central
+from .conjuntos import ConjuntoDatos
 from .estrategia import classify_scenario
 from .extractor import AccessRestrictionError, captcha_atendible, scrape
 from .inspector import InspectedPage, InspectionError, inspect_url
 from .intervencion import CanalIntervencion, IntervencionHumana
-from .monitoring import RunReport, configure_logging, write_report
+from .jerarquia import MAX_NODOS_DOM
+from .monitoring import (
+    RunReport, abrir_log_ejecucion, cerrar_log_ejecucion, describir_archivos, registrar_indice,
+    write_leeme, write_report,
+)
 from .selection import parse_json_body
-from .storage import compare_and_store_snapshot, json_structure_signature, save_results
-from .transform import transform_records
+from .storage import (
+    CARPETA_PERFILES, NOMBRE_HISTORIAL, compare_and_store_snapshot, crear_carpeta_ejecucion,
+    dominio_de_url, etiqueta_sitio, guardar_datos, guardar_en_bases_externas,
+    json_structure_signature, nombres_salida,
+)
+from .transform import transformar_conjuntos
 
 # Callback de progreso: progress(paso, total, titulo, detalle, estado)
 # con estado en {"running", "done", "error", "blocked"}.
@@ -66,13 +82,34 @@ class RunOutcome:
     """Resultado de una ejecución terminada.
 
     Atributos:
-        report: informe de ejecución (estado, conteos, advertencias, rutas).
+        report: informe de ejecución (estado, conteos, avisos, archivos).
         diagnostic: diagnóstico de la inspección en forma de diccionario.
-        report_path: ruta del informe JSON escrito en disco.
+        report_path: ruta de ``<sitio>_reporte.json`` dentro de la carpeta de la ejecución.
+        carpeta: carpeta de la ejecución (``<base>/<sitio>_<fecha>_<hhmm>``).
     """
     report: RunReport
     diagnostic: dict
     report_path: Path
+    carpeta: Path | None = None
+
+    def _ruta(self, clave: str) -> Path | None:
+        """Ruta de un archivo clave de la carpeta (``None`` sin carpeta)."""
+        return self.carpeta / nombres_salida(self.report.etiqueta)[clave] if self.carpeta else None
+
+    @property
+    def leeme_path(self) -> Path | None:
+        """Ruta de ``<sitio>_LEEME.md`` (el reporte legible), o ``None`` sin carpeta."""
+        return self._ruta("leeme")
+
+    @property
+    def excel_path(self) -> Path | None:
+        """Ruta de ``<sitio>_dataset.xlsx`` (puede no existir si la ejecución no guardó datos)."""
+        return self._ruta("excel")
+
+    @property
+    def base_central_path(self) -> Path | None:
+        """Ruta de la base central ``extracciones.sqlite`` (en la carpeta base)."""
+        return self.carpeta.parent / NOMBRE_BASE_CENTRAL if self.carpeta else None
 
 
 class RunFailure(RuntimeError):
@@ -162,27 +199,68 @@ def diagnose_config(
     return page
 
 
+def _regla_origen(regla: FieldRule) -> str:
+    """Origen documentado de un campo: selector/ruta más ``::atributo`` si lo hay."""
+    return regla.selector + (f"::{regla.attribute}" if regla.attribute else "")
+
+
+def _conjuntos_del_motor(acquisition, config: ScrapeConfig) -> list[ConjuntoDatos]:
+    """Conjuntos de datos de la adquisición, con exactamente uno principal.
+
+    Si el motor no entrega ``conjuntos`` (versión anterior o vacío) se construye
+    un único conjunto principal ``registros`` con los registros y los campos de
+    la configuración.
+    """
+    conjuntos = list(getattr(acquisition, "conjuntos", None) or [])
+    if not conjuntos:
+        if config.extraer_dom:
+            tipo, descripcion = "dom", "Jerarquía DOM de la página (un registro por elemento)"
+        elif config.method == AcquisitionMethod.API:
+            tipo, descripcion = "api_json", "Registros de la respuesta JSON de la API"
+        else:
+            tipo, descripcion = "registros_html", "Registros extraídos de la página con los selectores indicados"
+        conjuntos = [
+            ConjuntoDatos(
+                nombre="registros",
+                tipo=tipo,
+                descripcion=descripcion,
+                registros=list(acquisition.records),
+                origen_campos={regla.name: _regla_origen(regla) for regla in config.fields},
+                url_origen=config.url,
+                selector_registros=config.json_records_path or config.item_selector,
+                principal=True,
+            )
+        ]
+    principales = [c for c in conjuntos if c.principal]
+    elegido = principales[0] if principales else conjuntos[0]
+    return [replace(c, principal=c is elegido) for c in conjuntos]
+
+
 def run_job(
     config: ScrapeConfig,
     output_directory: Path,
-    format_name: str = "csv",
+    format_name: str | None = None,
     inspected_page: InspectedPage | None = None,
     progress: ProgressCallback | None = None,
     canal_captcha: CanalIntervencion | None = None,
 ) -> RunOutcome:
     """Ejecuta una tarea acotada; registra incluso los errores y restricciones.
 
-    Flujo: validar, inspeccionar (o reutilizar ``inspected_page``), detenerse si
-    el sitio restringe el acceso (401/403/429/CAPTCHA), adquirir, transformar,
-    guardar resultados y perfil, comparar con la ejecución anterior y escribir el
-    informe JSON. Cualquier excepción se registra en el informe antes de relanzarse
-    como ``RunFailure``.
+    Flujo: validar, crear la carpeta de la ejecución, inspeccionar (o reutilizar
+    ``inspected_page``), detenerse si el sitio restringe el acceso
+    (401/403/429/CAPTCHA), adquirir, limpiar cada conjunto de datos, guardar
+    resultados en **todos** los formatos (CSV, Excel, JSON, SQLite y linaje), el
+    perfil, la base central, comparar con la ejecución anterior y escribir
+    ``<sitio>_LEEME.md`` y ``<sitio>_reporte.json``. Cualquier excepción se registra en el
+    reporte (que se escribe igualmente) antes de relanzarse como ``RunFailure``.
 
     Args:
         config: configuración de scraping (se valida al inicio).
-        output_directory: carpeta de salida; se crea si no existe.
-        format_name: formato de almacenamiento (csv, excel, json, sqlite,
-            postgresql o mongodb).
+        output_directory: carpeta base de extracciones; dentro se crea una
+            carpeta por ejecución (``<sitio>_<fecha>_<hhmm>``).
+        format_name: obsoleto; se ignora. Siempre se generan todos los formatos.
+            (PostgreSQL/MongoDB se usan además solo si ``SCRAPER_POSTGRES_DSN`` /
+            ``SCRAPER_MONGODB_URI`` están definidas.)
         inspected_page: inspección previa reutilizable para evitar otra solicitud.
         progress: callback opcional ``progress(paso, total, titulo, detalle, estado)``
             que recibe los 9 pasos del flujo (estado: running, done, error o
@@ -192,9 +270,9 @@ def run_job(
             un CAPTCHA detiene la ejecución como antes.
 
     Returns:
-        ``RunOutcome`` con el informe, el diagnóstico y la ruta del informe. Si
-        el usuario canceló ante un CAPTCHA, el estado es "cancelled" y se guardó
-        lo extraído hasta ese momento.
+        ``RunOutcome`` con el informe, el diagnóstico, la carpeta de la
+        ejecución y la ruta de ``reporte.json``. Si el usuario canceló ante un
+        CAPTCHA, el estado es "cancelled" y se guardó lo extraído hasta ese momento.
 
     Raises:
         ValueError: si la configuración inicial no es válida.
@@ -207,10 +285,17 @@ def run_job(
         _emit(progress, 1, str(exc), "error")
         raise
     _emit(progress, 1, f"URL válida: {config.url}", "done")
-    output_directory.mkdir(parents=True, exist_ok=True)
-    logger = configure_logging(output_directory)
-    report = RunReport(source_url=config.url, method=config.method.value)
+    base = Path(output_directory)
+    carpeta = crear_carpeta_ejecucion(base, config.url)
+    etiqueta = etiqueta_sitio(config.url)
+    nombres = nombres_salida(etiqueta)
+    log_handler = abrir_log_ejecucion(carpeta, nombres["log"])
+    logger = logging.getLogger("smart_scraper")
+    inicio = time.monotonic()
+    report = RunReport(source_url=config.url, method=config.method.value, folder=str(carpeta))
     diagnostic: dict = {}
+    conjuntos_limpios: list[ConjuntoDatos] = []
+    linaje: list[dict] = []
     intervencion = None
     if canal_captcha is not None:
         intervencion = IntervencionHumana(
@@ -219,7 +304,10 @@ def run_job(
         )
     step = 2  # paso en curso, para informar en qué etapa ocurrió un error
     incident_reported = False
+    plan: dict[str, dict[str, str]] = {}
     try:
+        logger.info("Ejecución %s de %s (método %s) en %s",
+                    report.execution_id, config.url, config.method.value, carpeta)
         if inspected_page is not None:
             page = inspected_page
         else:
@@ -238,7 +326,14 @@ def run_job(
             )
         step = 4
         automatico = config.method != AcquisitionMethod.API and not config.fields
-        if automatico:
+        if config.extraer_dom:
+            _emit(
+                progress, 4,
+                "Jerarquía DOM completa: un registro por elemento (nodo, padre, nivel, "
+                "etiqueta, ruta CSS, atributos y texto propio).",
+                "done",
+            )
+        elif automatico:
             _emit(
                 progress, 4,
                 "Selección automática: se detectarán registros, campos y paginación "
@@ -252,8 +347,10 @@ def run_job(
         step = 5
         _emit(
             progress, 5,
-            f"Método {config.method.value}; máx. {config.max_records} registros, "
-            f"{config.max_pages} página(s), pausa {config.delay_seconds}s",
+            f"Método {config.method.value}; máx. "
+            + (f"{MAX_NODOS_DOM} elementos por página, " if config.extraer_dom
+               else f"{config.max_records} registros, ")
+            + f"{config.max_pages} página(s), pausa {config.delay_seconds}s",
             "done",
         )
         step = 6
@@ -282,6 +379,14 @@ def run_job(
             report.warnings.append(
                 "Selectores detectados automáticamente; quedan en el perfil guardado para revisarlos."
             )
+        report.warnings.extend(getattr(acquisition, "avisos", None) or [])
+        report.methods_used = list(getattr(acquisition, "methods_used", None) or [])
+        if {"selenium", "playwright"} & set(report.methods_used):
+            # Con navegador sí se inspeccionó el tráfico: el aviso de la inspección inicial ya no aplica.
+            report.warnings = [
+                aviso for aviso in report.warnings
+                if "no se inspeccionó el tráfico del navegador" not in aviso
+            ]
         report.skipped_urls = list(acquisition.skipped_urls)
         if acquisition.skipped_urls:
             report.warnings.append(
@@ -306,59 +411,83 @@ def run_job(
             )
         step = 7
         _emit(progress, 7, "Limpiando, normalizando y validando registros...", "running")
-        records, lineage, report.execution_id = transform_records(
-            acquisition.records,
-            config.fields,
-            config.url,
-            config.method.value,
-            report.execution_id,
+        crudos = _conjuntos_del_motor(acquisition, config)
+        limpieza = transformar_conjuntos(
+            crudos, config.fields, config.url, config.method.value, report.execution_id,
         )
-        report.records_found = len(acquisition.records)
-        report.records_saved = len(records)
-        if not records:
+        report.execution_id = limpieza.id_ejecucion
+        linaje = limpieza.linaje
+        report.quality = limpieza.calidad
+        report.records_found = limpieza.calidad["registros_encontrados"]
+        report.records_saved = limpieza.calidad["registros_guardados"]
+        report.invalid_fields = limpieza.calidad["requeridos_ausentes"]
+        # Los conjuntos secundarios vacíos no generan archivo; el principal siempre se guarda.
+        conjuntos_limpios = [c for c in limpieza.conjuntos if c.principal or c.registros]
+        principal = next(c for c in conjuntos_limpios if c.principal)
+        if not principal.registros:
             report.warnings.append(
                 "No se seleccionaron registros; verifica los selectores y el contenido de la respuesta."
             )
-        report.invalid_fields = sum(
-            item["validation_status"] != "valid" for item in lineage
-        )
         if report.invalid_fields:
             report.warnings.append(
                 f"Se detectaron {report.invalid_fields} valores ausentes en campos requeridos."
             )
         report.pages_visited = acquisition.pages_visited
+        if config.extraer_dom and any(
+            sum(1 for registro in acquisition.records if registro.get("url") == url) >= MAX_NODOS_DOM
+            for url in {registro.get("url") for registro in acquisition.records}
+        ):
+            report.warnings.append(
+                f"La página tiene más de {MAX_NODOS_DOM} elementos; se guardaron los primeros {MAX_NODOS_DOM}."
+            )
         _emit(
             progress, 7,
+            f"{len(conjuntos_limpios)} conjunto(s) de datos; principal «{principal.nombre}»: "
             f"{report.records_saved} registros válidos de {report.records_found}; "
             f"{report.invalid_fields} valores requeridos ausentes",
             "done",
         )
         step = 8
-        _emit(progress, 8, f"Guardando resultados en formato {format_name}...", "running")
-        history_db = (
-            output_directory / "scraper.sqlite3"
-            if format_name == "sqlite"
-            else output_directory / ".scraper_history.sqlite3"
-        )
-        report.output_paths.extend(
-            str(path)
-            for path in save_results(
-                records,
-                lineage,
-                output_directory,
-                format_name,
-                config.url,
-                config.method.value,
-                report.execution_id,
-            )
-        )
-        saved_profile = save_profile(config, output_directory / "profiles")
-        report.output_paths.append(str(saved_profile))
-        selectors = {
-            rule.name: rule.selector + (f"::{rule.attribute}" if rule.attribute else "")
-            for rule in config.fields
+        _emit(progress, 8, f"Guardando CSV, Excel, JSON, SQLite y linaje en {carpeta}...", "running")
+        resumen = {
+            "sitio": etiqueta, "dominio": dominio_de_url(config.url), "url": config.url,
+            "fecha": datetime.now().strftime("%Y-%m-%d %H:%M"), "metodo": config.method.value,
+            "id_ejecucion": report.execution_id, "paginas_visitadas": acquisition.pages_visited,
+            "conjunto_principal": principal.nombre, "registros_principal": report.records_saved,
+            "carpeta": carpeta.name,
         }
-        selectors["_item_selector"] = config.json_records_path or config.item_selector
+        rutas, plan = guardar_datos(
+            carpeta, conjuntos_limpios, linaje, None, config.url,
+            config.method.value, report.execution_id, resumen,
+        )
+        report.output_paths.extend(str(ruta) for ruta in rutas)
+        report.bases_externas, avisos_externos = guardar_en_bases_externas(
+            conjuntos_limpios, linaje, config.url, config.method.value, report.execution_id,
+        )
+        report.warnings.extend(avisos_externos)
+        report.conjuntos = [
+            {
+                "nombre": c.nombre,
+                "tipo": c.tipo,
+                "descripcion": c.descripcion,
+                "archivo": plan[c.nombre]["detalle"],
+                "registros": len(c.registros),
+                "columnas": c.columnas,
+                "principal": c.principal,
+            }
+            for c in sorted(conjuntos_limpios, key=lambda c: not c.principal)
+        ]
+        perfil = save_profile(config, base / CARPETA_PERFILES)
+        perfil_local = carpeta / nombres["perfil"]
+        shutil.copyfile(perfil, perfil_local)
+        report.output_paths.append(str(perfil_local))
+        if config.fields:
+            selectors = {rule.name: _regla_origen(rule) for rule in config.fields}
+        else:
+            selectors = dict(principal.origen_campos)
+        selectors["_item_selector"] = (
+            config.json_records_path or config.item_selector or principal.selector_registros
+        )
         structure = None
         if config.method.value == "api":
             try:
@@ -366,10 +495,10 @@ def run_job(
             except (ValueError, UnicodeDecodeError):
                 structure = None
         if structure is None:
-            structure = json_structure_signature(records)
+            structure = json_structure_signature(principal.registros)
         report.changes = compare_and_store_snapshot(
-            history_db, report.execution_id, records, page.report.api_hints, config.url,
-            selectors=selectors, json_structure=structure,
+            base / NOMBRE_HISTORIAL, report.execution_id, principal.registros,
+            page.report.api_hints, config.url, selectors=selectors, json_structure=structure,
         )
         if report.changes.get("baseline_created"):
             change_text = "línea base de cambios creada para este sitio"
@@ -379,7 +508,8 @@ def run_job(
             change_text = "sin cambios respecto a la ejecución anterior"
         _emit(
             progress, 8,
-            f"{len(report.output_paths)} archivo(s) guardados (incluye perfil); {change_text}",
+            f"Carpeta de la extracción: {carpeta}\n{len(rutas)} archivo(s) de datos (CSV, Excel, JSON, SQLite) "
+            f"y linaje; {change_text}",
             "done",
         )
         report.status = "cancelled" if acquisition.cancelled else "completed"
@@ -399,16 +529,34 @@ def run_job(
             _emit(progress, step, str(exc), "blocked" if blocked else "error")
     if intervencion is not None:
         report.captcha_events = list(intervencion.eventos)
-    report_path = output_directory / f"report-{report.execution_id}.json"
-    report.output_paths.append(str(report_path))
-    _emit(progress, 9, "Generando informe final...", "running")
-    write_report(report, output_directory)
+    report_path = carpeta / nombres["reporte"]
+    leeme_path = carpeta / nombres["leeme"]
+    _emit(progress, 9, f"Generando informe final ({leeme_path.name} y {report_path.name})...", "running")
+    report.files = describir_archivos(
+        etiqueta, plan, sorted(conjuntos_limpios, key=lambda c: not c.principal),
+        con_datos=bool(plan), bases_externas=report.bases_externas,
+    )
+    report.output_paths += [str(report_path), str(leeme_path), str(carpeta / nombres["log"])]
+    report.finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    report.duration_seconds = round(time.monotonic() - inicio, 2)
+    try:
+        try:
+            registrar_en_base_central(base, report, carpeta, conjuntos_limpios, linaje)
+            logger.info("Ejecución agregada a la base central %s", base / NOMBRE_BASE_CENTRAL)
+        except Exception as exc:  # la base central nunca debe romper la ejecución
+            report.warnings.append(f"No se pudo agregar la ejecución a la base central: {exc}")
+            logger.warning("Base central: %s", exc)
+        write_leeme(report, carpeta, conjuntos_limpios, linaje)
+        write_report(report, carpeta)
+        registrar_indice(base, report, carpeta)
+    finally:
+        cerrar_log_ejecucion(log_handler)
     _emit(
         progress, 9,
-        f"Estado: {report.status}; informe: {report_path}",
+        f"Estado: {report.estado}; carpeta: {carpeta}\nLEEME: {leeme_path}",
         "done" if report.status in {"completed", "cancelled"} else "error",
     )
-    outcome = RunOutcome(report, diagnostic, report_path)
+    outcome = RunOutcome(report, diagnostic, report_path, carpeta)
     if report.status not in {"completed", "cancelled"}:
         raise RunFailure(report.error or "La ejecución no pudo completarse.", outcome)
     return outcome

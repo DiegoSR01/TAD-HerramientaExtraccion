@@ -5,8 +5,10 @@ Flujo:
      y, opcionalmente, método `selenium` (headless). Máx. 5 páginas por corrida.
   2. Limpia los registros crudos de la corrida `requests` (principal).
   3. Guarda `datasets/books_toscrape.{sqlite,csv,xlsx}` (el xlsx incluye la hoja
-     `lineage` generada por la herramienta) y deja report/log en
-     `datasets/run_output/<método>/`.
+     `linaje` por columna generada por la herramienta). Cada corrida deja su
+     carpeta completa (CSV, Excel, JSON, SQLite, linaje, LEEME y reporte, todos con
+     el prefijo `toscrape_books_`) en
+     `datasets/run_output/<método>/toscrape_books_<fecha>_<hhmm>/`.
 
 Uso (desde la raíz del repositorio):
     python scripts/build_dataset.py              # requests + selenium
@@ -66,10 +68,23 @@ def run(method: AcquisitionMethod):
     """Ejecuta una corrida de la herramienta y devuelve (outcome | None, error | None)."""
     out = RUN_OUTPUT / method.value
     try:
-        return run_job(build_config(method), out, "excel"), None
+        return run_job(build_config(method), out), None
     except RunFailure as exc:
         print(f"[{method.value}] FALLÓ: {exc}")
         return exc.outcome, str(exc)
+
+
+def leer_principal(outcome) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Lee el conjunto principal y el linaje por columna de la carpeta de la corrida."""
+    principal = outcome.report.principal()
+    if principal is None or outcome.carpeta is None:
+        raise RuntimeError("La corrida no guardó un conjunto principal.")
+    datos = pd.read_csv(outcome.carpeta / principal["archivo"], encoding="utf-8-sig")
+    # Las rutas salen del reporte, no se adivinan: "archivo" es el CSV relativo y
+    # "archivos_clave" lleva el nombre del linaje (con el prefijo del sitio).
+    nombre_linaje = outcome.report.to_dict()["archivos_clave"]["linaje"]
+    linaje = pd.read_csv(outcome.carpeta / nombre_linaje, encoding="utf-8-sig")
+    return datos, linaje[linaje["conjunto"] == principal["nombre"]].reset_index(drop=True)
 
 
 def parse_rating(value) -> int | None:
@@ -114,7 +129,7 @@ def save(df: pd.DataFrame, lineage: pd.DataFrame | None) -> None:
     with pd.ExcelWriter(DATASETS / "books_toscrape.xlsx", engine="openpyxl") as writer:
         df.to_excel(writer, sheet_name="books", index=False)
         if lineage is not None:
-            lineage.to_excel(writer, sheet_name="lineage", index=False)
+            lineage.to_excel(writer, sheet_name="linaje", index=False)
     db = DATASETS / "books_toscrape.sqlite"
     db.unlink(missing_ok=True)
     with sqlite3.connect(db) as con:
@@ -130,9 +145,7 @@ def save(df: pd.DataFrame, lineage: pd.DataFrame | None) -> None:
         out["rating"] = out["rating"].astype(object).where(out["rating"].notna(), None)
         out.to_sql("books", con, if_exists="append", index=False)
         if lineage is not None:
-            lin = lineage.copy()
-            lin["transformations"] = lin["transformations"].astype(str)
-            lin.to_sql("lineage", con, if_exists="replace", index=False)
+            lineage.astype(str).to_sql("linaje", con, if_exists="replace", index=False)
 
 
 def main() -> int:
@@ -153,9 +166,7 @@ def main() -> int:
         else:
             print(f"[selenium] registros guardados: {sel.report.records_saved}")
 
-    xlsx = next((RUN_OUTPUT / "requests").glob("records-*.xlsx"))
-    raw = pd.read_excel(xlsx, sheet_name="records")
-    lineage = pd.read_excel(xlsx, sheet_name="lineage")
+    raw, lineage = leer_principal(outcome)
     df = clean(raw, "requests")
     save(df, lineage)
     print(f"Dataset final: {len(df)} filas -> {DATASETS}")

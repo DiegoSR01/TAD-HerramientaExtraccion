@@ -114,21 +114,24 @@ def test_pagina_sin_registros_repetidos():
 
 def test_run_job_sin_campos_detecta_y_guarda_el_perfil(site, tmp_path):
     config = ScrapeConfig(url=f"{site}/catalogo", method=AcquisitionMethod.REQUESTS)
-    report = run_job(config, tmp_path, "json").report
+    outcome = run_job(config, tmp_path)
+    report = outcome.report
     assert report.status == "completed"
     assert report.auto_selection["item_selector"] == "div.card"
     assert report.auto_selection["pagination_selector"] == 'a[rel~="next"]'
     assert report.records_saved == 4
-    perfil = load_profile(tmp_path / "profiles", config.url)
+    perfil = load_profile(tmp_path / "perfiles", config.url)
     assert perfil is not None  # el perfil queda con los selectores detectados
-    assert {regla.name for regla in perfil.fields} >= {"nombre", "precio", "enlace_url"}
-    datos = json.loads(next(tmp_path.glob("records-*.json")).read_text(encoding="utf-8"))
-    assert datos[0]["data"]["nombre"] == "Producto 1" and datos[0]["data"]["precio"] == "$10"
+    assert {regla.name for regla in perfil.fields} >= {"nombre", "precio", "url"}
+    datos = json.loads((outcome.carpeta / "127_0_0_1_datos.json").read_text(encoding="utf-8"))
+    principal = next(c for c in report.conjuntos if c["principal"])["nombre"]
+    primero = datos["conjuntos"][principal]["registros"][0]
+    assert primero["nombre"] == "Producto 1" and primero["precio"] == "$10"
 
 
 def test_run_job_sin_grupo_repetido_usa_la_tabla(site, tmp_path):
     config = ScrapeConfig(url=f"{site}/table", method=AcquisitionMethod.REQUESTS)
-    report = run_job(config, tmp_path, "json").report
+    report = run_job(config, tmp_path).report
     assert report.status == "completed"
     assert report.auto_selection == {}
     assert report.records_saved == 1
@@ -150,39 +153,6 @@ def test_menu_desplegable_fuera_de_nav_no_gana_a_las_tarjetas():
     nombres = [regla.name for regla in estructura.fields]
     assert nombres[0] == "imagen"  # sin "imagen_imagen" ni clases de Tailwind
     assert "badge" in nombres
-
-
-def test_gui_descarta_la_deteccion_de_otra_url():
-    tk = pytest.importorskip("tkinter")
-    from smart_scraper.gui import ScraperWindow
-
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("sin pantalla")
-    root.withdraw()
-    try:
-        ventana = ScraperWindow(root)
-        estructura = detectar_estructura(_html_tarjetas())
-
-        def usar(url: str) -> None:
-            ventana.url.delete(0, "end")
-            ventana.url.insert(0, url)
-
-        usar("https://a.example/")
-        ventana._fill_detected(estructura, AcquisitionMethod.REQUESTS, "https://a.example/")
-        usar("https://b.example/")
-        ventana._discard_stale_detection()
-        assert ventana._selector_values() == ("", "", "")
-
-        usar("https://a.example/")
-        ventana._fill_detected(estructura, AcquisitionMethod.REQUESTS, "https://a.example/")
-        ventana.fields.insert("end", "\nextra=p")  # edición manual: se respeta
-        usar("https://c.example/")
-        ventana._discard_stale_detection()
-        assert "extra=p" in ventana._selector_values()[1]
-    finally:
-        root.destroy()
 
 
 def test_el_navegador_espera_a_que_la_spa_termine_de_pintar():
@@ -212,3 +182,45 @@ def test_el_navegador_espera_a_que_la_spa_termine_de_pintar():
     sesion = SesionFalsa(ScrapeConfig(url="https://spa.example/", method=AcquisitionMethod.SELENIUM))
     html = sesion.adquirir("https://spa.example/")
     assert html.count("class='card'") == 4
+
+
+def test_rechaza_plantillas_sin_renderizar():
+    # Angular antes de pintar: todos los textos son {{ ... }}
+    html = "<div id='lista'>" + "".join(
+        f"<div class='item'><span>{{{{t.titulo{n}}}}}</span><b>{{{{t.autor}}}}</b></div>" for n in range(6)
+    ) + "</div>"
+    assert detectar_estructura(html) is None
+
+
+def test_penaliza_bloques_de_cabecera_y_marca():
+    marca = "<div id='top-brand'>" + "".join(
+        f"<div class='cell'><span>Redalyc</span><a href='/s{n}'>Sección {n}</a></div>" for n in range(8)
+    ) + "</div>"
+    tarjetas = "".join(
+        f'<div class="card"><h3>Artículo {n} sobre educación</h3><p>Resumen del artículo número {n} con texto.</p></div>'
+        for n in range(4)
+    )
+    estructura = detectar_estructura(f"<body>{marca}<main>{tarjetas}</main></body>")
+    assert estructura is not None and estructura.item_selector == "div.card"
+
+
+def test_nombres_semanticos_cuando_la_clase_no_informa():
+    items = "".join(
+        f'<div class="entrada"><div><a href="/n/{n}"><img src="/i/{n}.jpg"></a></div>'
+        f"<h2>Noticia número {n}</h2><div>2026-03-{n:02d}</div><div>${n}.99</div>"
+        f"<div>{'Un texto descriptivo bastante largo para ser una descripción del elemento. ' * 2}{n}</div></div>"
+        for n in range(1, 6)
+    )
+    estructura = detectar_estructura(f"<main>{items}</main>")
+    nombres = [regla.name for regla in estructura.fields]
+    assert nombres == ["url", "imagen", "titulo", "fecha", "precio", "descripcion"]
+    registro = select_html(f"<main>{items}</main>", estructura.item_selector, estructura.fields)[0]
+    assert registro["precio"] == "$1.99" and registro["fecha"] == "2026-03-01"
+
+
+def test_nombres_genericos_repetidos_se_numeran_desde_uno():
+    items = "".join(
+        f"<li class='fila'><span>Alfa {n}</span><span>Beta {n}</span><span>Gamma {n}</span></li>" for n in range(5)
+    )
+    nombres = [regla.name for regla in detectar_estructura(f"<ul>{items}</ul>").fields]
+    assert nombres == ["texto_1", "texto_2", "texto_3"]

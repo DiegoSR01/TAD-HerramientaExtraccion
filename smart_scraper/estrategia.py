@@ -2,7 +2,7 @@
 
 Rol en la arquitectura: traduce el ``InspectionReport`` (señales heurísticas
 del inspector) a una etiqueta legible y a la estrategia de adquisición
-recomendada (requests, selenium, playwright, api o detener). Lo usan la
+recomendada (auto, requests, selenium, playwright, api o detener; el método ``auto`` también es válido al ejecutar). Lo usan la
 orquestación (``app``) y la interfaz gráfica para el paso "Presentación de
 resultados" del flujo.
 """
@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field
 
 from .inspector import InspectionReport
 
+STRATEGY_AUTO = "auto"  # método AUTO: requests y, si hace falta, navegador
 STRATEGY_REQUESTS = "requests"
 STRATEGY_SELENIUM = "selenium"
 STRATEGY_PLAYWRIGHT = "playwright"
@@ -77,6 +78,12 @@ def classify_scenario(report: InspectionReport, intervencion_humana: bool = Fals
     if report.api_hints:
         signals.append("Endpoints API candidatos")
 
+    if report.robots_bloqueado:
+        return Scenario(
+            "Bloqueado por robots.txt", STRATEGY_STOP,
+            "El robots.txt del sitio no permite el acceso automatizado a esta ruta; no se extraen datos.",
+            signals + ["robots.txt"], blocked=True,
+        )
     if report.captcha_detected and intervencion_humana:
         razon = (
             "Se detectó un CAPTCHA. Al pulsar «Extraer y guardar» se abrirá el navegador "
@@ -125,7 +132,8 @@ def classify_scenario(report: InspectionReport, intervencion_humana: bool = Fals
         hint = " Existen endpoints API candidatos que podrían usarse si están autorizados." if report.api_hints else ""
         return Scenario(
             "JavaScript/SPA", STRATEGY_SELENIUM,
-            "El contenido parece renderizarse en el cliente; usa un navegador real (selenium o playwright)." + hint,
+            "El contenido parece renderizarse en el cliente; usa un navegador real (selenium o playwright); "
+            "el método auto lo decide solo." + hint,
             signals,
         )
     if report.pagination_detected:

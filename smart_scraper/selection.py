@@ -10,13 +10,27 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from urllib.parse import urljoin
+
 from bs4 import BeautifulSoup
 
 from .config import FieldRule
 
 
+_ATRIBUTOS_URL = {"href", "src", "data-src", "poster", "action"}
+
+
+def _absoluta(base_url: str, valor: str) -> str:
+    """URL absoluta para enlaces e imágenes relativos (deja intactos ``mailto:``, ``data:``, ``#``...)."""
+    valor = valor.strip()
+    if not valor or valor.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+        return valor
+    return urljoin(base_url, valor)
+
+
 def select_html(
-    html: str, item_selector: str = "", fields: list[FieldRule] | None = None, limit: int = 250
+    html: str, item_selector: str = "", fields: list[FieldRule] | None = None, limit: int = 250,
+    base_url: str = "",
 ) -> list[dict[str, Any]]:
     """Extrae registros de HTML mediante selectores CSS.
 
@@ -30,6 +44,8 @@ def select_html(
         item_selector: selector CSS de los elementos repetidos; vacío usa el documento.
         fields: reglas de campos.
         limit: máximo de registros.
+        base_url: URL de la página; si se indica, los atributos ``href``/``src``
+            relativos se convierten en URL absolutas (``./img.png`` → ``https://sitio/img.png``).
 
     Returns:
         Lista de registros; los campos no encontrados valen ``None``.
@@ -71,6 +87,8 @@ def select_html(
             value = None
             if selected is not None:
                 value = selected.get(rule.attribute) if rule.attribute else selected.get_text(" ", strip=True)
+                if base_url and rule.attribute in _ATRIBUTOS_URL and isinstance(value, str):
+                    value = _absoluta(base_url, value)
             record[rule.name] = value
         results.append(record)
     return results

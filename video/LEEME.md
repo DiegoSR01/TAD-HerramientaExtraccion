@@ -1,6 +1,33 @@
 # Video de demostración
 
-## Entregable principal: "Arquitectura ejecutada" (`demo_avance.mp4`, 3:20)
+## Entregable principal: "Extraer todo" (`demo_extraccion_total.mp4`, 5:00)
+
+Grabación real (1920x1080, 30 fps, 5:00, sin audio) de la **interfaz nueva**: una URL, un tipo de extracción y el botón verde **Extraer todo**. Narra: **Andrea Arroyo** (Tecnológico de Toluca, Técnicas de Adquisición de Datos; integrantes Nelson Noriega, Andrea Arroyo y Diego Salazar).
+
+| Archivo | Contenido |
+|---|---|
+| `demo_extraccion_total.mp4` | Video con subtítulos quemados |
+| `demo_extraccion_total_sin_subs.mp4` | Sin subtítulos (para editar con la voz) |
+| `demo_extraccion_total.srt` | Subtítulos sincronizados con los instantes reales de cada paso |
+| `guion_demo_extraccion_total.md` | Guion para narrar: por escena, tiempo inicio-fin, qué se ve y el texto (~2,3 palabras/s) |
+| `grabar_demo_extraccion_total.py` | Script que graba todo (reutiliza helpers de `grabar_demo.py` y `grabar_demo_avance.py`) |
+
+Contenido: portada (0:00) -> diapositiva "solo dos datos y un botón" con las reglas automáticas (0:12) -> GUI en vivo con tres escenarios, cada uno con rótulo, panel de progreso de 9 pasos y tarjeta de resultado: **a)** books.toscrape.com con Automático (Requests, 5 páginas, 100 registros x 6 columnas), **b)** redalyc.org con Automático (cambia solo a Selenium, 174 registros en el conjunto principal, 11 conjuntos), **c)** worldbank.org/en/home con Playwright (8 registros, 14 conjuntos) -> VS Code con la carpeta de la ejecución y su LEEME -> diapositivas con datos reales: hojas y filas del Excel, consulta SQL a `extracciones.sqlite` y salida de pytest (155 pruebas aprobadas) -> cierre con resumen.
+
+**Disposición:** se graba el área de trabajo del monitor principal sobre un fondo oscuro propio; la GUI y VS Code ocupan la parte superior y la banda inferior queda libre para los subtítulos. Los navegadores de Selenium y Playwright van sin ventana (headless): el avance se ve en el panel de progreso. Las cifras de los subtítulos salen de las ejecuciones reales de la grabación.
+
+```powershell
+python video/grabar_demo_extraccion_total.py                      # graba y genera mp4, .srt y guion (~4 min de captura + pytest)
+python video/grabar_demo_extraccion_total.py --ensayo             # mismos pasos, sin grabar
+python video/grabar_demo_extraccion_total.py --solo-subtitulos    # rehace mp4/srt/guion desde la última grabación
+python video/grabar_demo_extraccion_total.py --solo-diapositivas  # solo dibuja video/_total_*.png
+```
+
+No toque teclado ni mouse durante la grabación; se minimizan todas las ventanas al inicio y se restauran al final. Los datos van a `video/demo_output_extraccion_total/` (ignorado por git). Pocas peticiones, con la pausa automática de 1,5 s, solo a los sitios indicados. Selenium falla a veces con "Timed out receiving message from renderer"; el script repite la grabación hasta 4 veces si algún escenario no termina completado.
+
+---
+
+## Versión histórica: "Arquitectura ejecutada" (`demo_avance.mp4`, interfaz anterior con selectores)
 
 Grabación real (1920x1080, 30 fps, 3:30 a 4:45 aprox., sin audio) de la herramienta ejecutando la arquitectura con el **panel de progreso** de la GUI (barra, contador n/9, tiempo, 9 pasos, escenario/estrategia y registro).
 

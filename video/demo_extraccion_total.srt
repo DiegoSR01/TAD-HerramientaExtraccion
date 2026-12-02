@@ -1,0 +1,234 @@
+1
+00:00:00,500 --> 00:00:06,265
+Hola, somos Nelson Noriega, Andrea Arroyo y
+Diego Salazar, del Tecnológico de Toluca.
+
+2
+00:00:06,265 --> 00:00:12,097
+Presentamos nuestro Web Scraper Inteligente
+para la materia Técnicas de Adquisición de
+
+3
+00:00:12,097 --> 00:00:12,504
+Datos.
+
+4
+00:00:13,304 --> 00:00:19,890
+La idea es simple: solo escribimos la
+dirección de la página y elegimos el tipo de
+
+5
+00:00:19,890 --> 00:00:26,890
+extracción. Con un clic en Extraer todo, la
+herramienta genera CSV, Excel, JSON, SQLite,
+
+6
+00:00:26,958 --> 00:00:33,958
+linaje y un archivo LEEME, y además guarda
+todo en una base central. Respeta robots.txt,
+
+7
+00:00:34,026 --> 00:00:41,026
+y si aparece un CAPTCHA o un inicio de sesión
+solo se pausa para que intervenga una persona:
+
+8
+00:00:41,415 --> 00:00:42,700
+nunca los evade.
+
+9
+00:00:43,900 --> 00:00:50,643
+Primer escenario: books.toscrape.com, un sitio
+de práctica con HTML estático y varias
+
+10
+00:00:50,643 --> 00:00:55,006
+páginas. Dejamos el tipo en Automático, el
+recomendado.
+
+11
+00:00:55,806 --> 00:01:01,214
+Pulsamos Extraer todo. El modo Automático
+prueba primero con Requests, encuentra los
+
+12
+00:01:01,214 --> 00:01:06,492
+libros en el HTML y no necesita navegador.
+Recorre las páginas y guarda los datos.
+
+13
+00:01:07,292 --> 00:01:13,638
+Resultado: método Requests, 5 páginas y 100
+registros, con 6 columnas. El aviso de
+
+14
+00:01:13,638 --> 00:01:17,507
+JavaScript es solo una heurística: Requests
+bastó.
+
+15
+00:01:18,307 --> 00:01:25,307
+Segundo escenario: redalyc.org, un portal
+hecho con Angular que carga sus datos con
+
+16
+00:01:26,161 --> 00:01:29,284
+JavaScript. De nuevo, Automático.
+
+17
+00:01:30,084 --> 00:01:37,084
+Pulsamos Extraer todo. El modo Automático
+empieza con Requests; como la página depende
+
+18
+00:01:40,521 --> 00:01:47,521
+de JavaScript, cambia solo a Selenium: abre
+Chrome, espera a que el sitio termine de
+
+19
+00:01:50,716 --> 00:01:57,716
+cargar y, además del contenido visible,
+captura las respuestas JSON que usa la propia
+
+20
+00:02:01,032 --> 00:02:08,032
+página. Se mantiene la pausa entre
+solicitudes, se respeta robots.txt y, si
+
+21
+00:02:10,135 --> 00:02:17,135
+aparece un CAPTCHA o un inicio de sesión, la
+herramienta solo se detiene para que
+
+22
+00:02:19,966 --> 00:02:22,757
+intervenga una persona.
+
+23
+00:02:23,557 --> 00:02:30,163
+Resultado: Selenium, 174 registros en el
+conjunto principal, que viene de una API JSON
+
+24
+00:02:30,163 --> 00:02:33,772
+de la página, y 11 conjuntos de datos en
+total.
+
+25
+00:02:34,572 --> 00:02:41,572
+Tercer escenario: el sitio del Banco Mundial.
+Aquí elegimos manualmente el tipo Playwright,
+
+26
+00:02:43,783 --> 00:02:46,009
+que controla Chromium.
+
+27
+00:02:46,809 --> 00:02:53,565
+Pulsamos Extraer todo. Playwright abre
+Chromium, carga la página y espera el
+
+28
+00:02:53,565 --> 00:03:00,565
+contenido dinámico. La herramienta recupera lo
+que encuentra: tarjetas de programas, datos
+
+29
+00:03:01,565 --> 00:03:08,565
+estructurados JSON-LD y metadatos. El flujo de
+nueve pasos es el mismo en los tres
+
+30
+00:03:08,854 --> 00:03:09,832
+escenarios.
+
+31
+00:03:10,632 --> 00:03:17,492
+Resultado: Playwright, 8 registros en el
+conjunto principal y 14 conjuntos de datos.
+
+32
+00:03:17,492 --> 00:03:22,228
+Tres sitios distintos, la misma interfaz y el
+mismo botón.
+
+33
+00:03:23,028 --> 00:03:28,911
+Cada ejecución crea su propia carpeta. Todos
+los archivos llevan el nombre del sitio, por
+
+34
+00:03:28,911 --> 00:03:34,927
+ejemplo toscrape_books: el LEEME, el Excel, el
+JSON, la base SQLite, el linaje, el reporte,
+
+35
+00:03:34,927 --> 00:03:37,108
+el perfil, el registro y los CSV.
+
+36
+00:03:37,908 --> 00:03:44,908
+El LEEME resume la ejecución: sitio, método
+usado, páginas visitadas, conjuntos de datos,
+
+37
+00:03:45,272 --> 00:03:52,139
+columnas, avisos y la lista de archivos
+generados, para que cualquiera la entienda.
+
+38
+00:03:52,939 --> 00:03:59,939
+El Excel trae una hoja de resumen, una hoja
+por cada conjunto de datos y una hoja de
+
+39
+00:04:00,409 --> 00:04:07,409
+linaje que indica de dónde salió cada dato.
+Estos son los datos reales de la primera
+
+40
+00:04:07,878 --> 00:04:08,856
+extracción.
+
+41
+00:04:09,656 --> 00:04:16,376
+Y la base central, extracciones punto sqlite,
+junta todas las ejecuciones. Con una consulta
+
+42
+00:04:16,376 --> 00:04:22,432
+SQL vemos los tres sitios: método usado,
+conjunto principal y número de registros,
+
+43
+00:04:22,432 --> 00:04:23,835
+directo de la base.
+
+44
+00:04:24,635 --> 00:04:30,386
+Para terminar, las pruebas automáticas con
+pytest: 155 pruebas aprobadas. Verifican la
+
+45
+00:04:30,386 --> 00:04:34,465
+extracción, el almacenamiento, la base central
+y la interfaz.
+
+46
+00:04:35,265 --> 00:04:42,265
+En resumen: con solo una dirección y un tipo
+de extracción, la herramienta obtuvo datos de
+
+47
+00:04:42,552 --> 00:04:49,272
+tres sitios distintos, los guardó en CSV,
+Excel, JSON y SQLite con su linaje, y los
+
+48
+00:04:49,272 --> 00:04:56,272
+reunió en una base central. Todo con una pausa
+entre solicitudes y sin evadir CAPTCHA ni
+
+49
+00:04:56,397 --> 00:04:59,878
+inicios de sesión. Gracias por su atención.

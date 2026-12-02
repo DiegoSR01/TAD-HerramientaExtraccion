@@ -1,74 +1,39 @@
 # Informe técnico y evidencias de prueba
 
+Tecnológico Nacional de México, Instituto Tecnológico de Toluca. Materia: Técnicas de Adquisición de Datos. Integrantes: Nelson Noriega, Andrea Arroyo y Diego Salazar. Estado al 2 de diciembre de 2026.
+
 ## Alcance y resultado
 
-Scraper configurable de ejecución local: diagnóstico heurístico, clasificación del escenario con recomendación de estrategia, cuatro vías de adquisición, selección CSS/JSON, transformación y trazabilidad, persistencia/exportación, detección de cambios entre ejecuciones y una interfaz gráfica con panel de progreso. El sistema se detiene ante CAPTCHA/challenge, autenticación no satisfecha, HTTP 403/429 y rutas que `robots.txt` no permite; no incorpora mecanismos de evasión.
+Herramienta de extracción web local (`smart_scraper`) que extrae todo el contenido útil de una URL con solo indicar la dirección y el tipo de extracción. Detecta sola los datos, los organiza en conjuntos con nombre, los limpia, registra su linaje por columna y siempre los guarda en CSV, Excel, JSON y SQLite, además de una base central con todas las ejecuciones. Se usa desde una interfaz gráfica mínima con panel de progreso de nueve pasos o desde código. Se detiene ante `robots.txt`, HTTP 401/403/429, autenticación y CAPTCHA; el CAPTCHA solo pausa la extracción para que una persona lo resuelva, y no existe ningún mecanismo de evasión.
 
-Resumen de la evidencia al 20 de noviembre de 2026:
+Resumen de la evidencia:
 
-- **32 pruebas automatizadas** aprobadas (`python -m pytest -q`): 14 de integración con sitios simulados y 18 del panel de progreso, el clasificador de escenarios y la detección de cambios.
-- **Evidencia multisitio real:** 10 escenarios declarativos ejecutados con un único motor sobre **5 sitios** y **9 mecanismos distintos**: 7 extracciones completadas (**186 registros**) y 3 incidencias o restricciones identificadas con informe (login detectado, `robots.txt` de Google que no permite la ruta, CAPTCHA de nopecha.com).
-- Dataset consolidado en SQLite, CSV y Excel (`datasets/multisitio/`), además del dataset de 100 libros (`datasets/`).
+- **155 pruebas automatizadas** aprobadas (`python -m pytest -o addopts="" -q`, unos 18 s).
+- **Validación en vivo (1 y 2 de diciembre de 2026)** con Requests, Selenium y Playwright sobre books.toscrape.com, redalyc.org y worldbank.org.
+- **Evidencia previa de noviembre de 2026:** 10 escenarios sobre 5 sitios (7 extracciones, 186 registros, 3 incidencias detectadas sin evadirlas), clasificación legal de 7 sitios y dataset de 100 libros.
 
-## Escenarios cubiertos por pruebas automatizadas
+## Interfaz «Extraer todo» y método Automático
 
-`tests/test_pipeline.py` levanta un servidor local efímero y reproduce estos escenarios:
+La interfaz (`smart_scraper/gui.py`) solo pide dos datos: la **URL** y el **Tipo de extracción**: Automático (recomendado), Requests, Selenium, Playwright (se marca «no instalado» si falta) y API JSON (pide confirmar una vez que se tiene autorización para el endpoint). Un único botón, **Extraer todo** (o Enter en la URL), inicia la tarea en un hilo de trabajo.
 
-| Sitio simulado | Escenario | Evidencia/capacidad |
-|---|---|---|
-| `/static` | HTML estático | Detección del título, selector CSS y extracción de registros |
-| `/dynamic` | JavaScript y carga | Pistas `fetch`/API e `IntersectionObserver` detectadas |
-| `/loadmore` | Carga bajo demanda | Botón de carga y evento detectados |
-| `/api/products` | API REST/JSON | Método API con autorización explícita y ruta `items` |
-| `/graphql` | Respuesta JSON tipo GraphQL | Fixture preparado para respuestas JSON de API |
-| `/pagination` | Paginación | Seguimiento CSS de `next`, dos páginas y pausa mínima |
-| `/table` | Tabla | Selección de columnas y filas |
-| `/auth` | Autenticación | HTTP 401 y formulario de contraseña detectados; se detiene |
-| `/authorized` | Acceso autenticado permitido | Encabezado Bearer local válido; sin automatizar el login |
-| `/captcha` | CAPTCHA | Bloqueo reportado; no se intenta resolver |
+- No hay selectores, campos, paginación, límites ni formato que configurar. La configuración automática (`config.config_extraer_todo(url, metodo)`) sigue la paginación detectada hasta 5 páginas del mismo host, hasta 1 000 registros, pausa de 1,5 s, 20 s de tiempo límite y, con navegador, 3 desplazamientos.
+- **Opciones avanzadas** (plegadas): carpeta base de las extracciones y **Jerarquía DOM completa** (un registro por elemento, hasta 20 000 por página). Para afinar selectores o límites se usa la API de Python (`ScrapeConfig`, `run_job`).
+- **Panel de progreso** de 9 pasos (ingreso de URL, diagnóstico, presentación de resultados, selección de datos, configuración, ejecución del motor, limpieza y validación, almacenamiento, reporte final) con estados pendiente, en ejecución, completado, error o bloqueado; barra con `n / 9` y tiempo transcurrido; cuadro «Escenario detectado / Estrategia» (naranja como INCIDENCIA si se detiene) y log con marcas de tiempo. El avance se notifica con el callback opcional `run_job(config, progress=cb)`.
+- **Tarjeta de resultado** al terminar: sitio, estado, conjunto principal y carpeta, con los botones Abrir carpeta, Abrir LEEME, Abrir Excel y Abrir base central.
 
-Los adaptadores Requests/BeautifulSoup y API se prueban contra el servidor local; Selenium y Playwright se prueban con adaptadores de navegador simulados para no requerir instalar navegadores ni abrir tráfico adicional. Por eso estas pruebas **no sustituyen** la ejecución real con navegador, que se documenta aparte en la sección «Evidencia multisitio» (Selenium real sobre sitios de práctica). El fixture de paginación valida el recorrido y los límites de scroll se verifican en el adaptador de navegador.
+![Figura 1. Interfaz actual con books.toscrape.com y el método Automático: nueve pasos completados y tarjeta de resultado (Requests, 5 páginas, 100 registros × 6 columnas). El aviso de JavaScript es solo una heurística.](figuras/figura1_interfaz_books_resultado.png)
 
-Además, `tests/test_progreso_y_cambios.py` (con `tests/conftest.py`) cubre:
+### Método Automático
 
-- el orden y los estados de los 9 pasos del progreso (`run_job(..., progress=cb)` y `diagnose_config(config, progress=)`), incluida la detención con estado `blocked`;
-- el clasificador `classify_scenario` para HTML estático, paginación, tablas, JavaScript, scroll infinito, carga bajo demanda, API JSON, autenticación y CAPTCHA;
-- la detección de cambios ampliada (selectores, columnas nuevas, estructura JSON, variación de registros) y la migración de una base SQLite antigua.
+Empieza con Requests (una petición HTML acotada) y cambia a navegador (Selenium) si la página se genera con JavaScript. Indicios (`fuentes.indicios_js` e `indicios_bloques_js`): marcadores `{{ }}` sin renderizar o `ng-app`; contenedores de aplicación vacíos (`#root`, `#app`, `#__next`, `app-root`); muy poco texto visible con varios scripts o aviso de activar JavaScript; bloques armados con JavaScript en plantillas tipo Adobe Edge Delivery/AEM (`section-metadata`, `aem.js`, componentes web con guion, varios módulos); y ausencia de datos repetidos o tablas en una página con poco texto y scripts. Si el navegador no se puede abrir, continúa con Requests y lo avisa.
 
-Resultado: **32 pruebas aprobadas** (14 + 18).
+### Clasificador de escenarios
 
-## Cuatro métodos y criterios
-
-1. Requests + BeautifulSoup: contenido HTML recibido en una solicitud acotada.
-2. Selenium: renderizado DOM con Chrome; scroll opcional y acotado.
-3. Playwright: renderizado DOM; dependencia opcional.
-4. API autorizada: JSON explícito con confirmación de autorización.
-
-Las rutas CSS de campos se aplican al HTML renderizado o descargado. Las rutas JSON usan segmentos con punto. La ruta de paginación debe ser CSS y sus enlaces se limitan al mismo host.
-
-## Interfaz con panel de progreso
-
-La GUI (`smart_scraper/gui.py`) muestra el flujo esperado del reto como un **stepper de 9 pasos** que se actualiza en vivo mientras la tarea corre en un hilo de trabajo:
-
-1. Ingreso de URL y validación
-2. Diagnóstico automatizado
-3. Presentación de resultados
-4. Selección de datos
-5. Configuración de extracción
-6. Ejecución del motor
-7. Limpieza y validación
-8. Almacenamiento
-9. Reporte final
-
-Cada paso pasa por los estados pendiente, en ejecución, completado, error o bloqueado. Junto al stepper hay una barra de progreso con contador `n / 9`, el tiempo transcurrido, un **cuadro «Escenario detectado / Estrategia»** (se pinta en naranja como **INCIDENCIA** cuando el acceso se detiene) y un registro con marcas de tiempo. La orquestación notifica el avance mediante un callback opcional: `run_job(config, ..., progress=cb)` y `diagnose_config(config, progress=cb)`; sin callback el comportamiento es el de antes, de modo que las pruebas y el uso programático no dependen de la interfaz.
-
-## Clasificador de escenarios y selección de estrategia
-
-El módulo `smart_scraper/estrategia.py` convierte el `InspectionReport` del inspector en un `Scenario` (etiqueta, estrategia, motivo, señales y bandera `blocked`) mediante `classify_scenario`. La prioridad de evaluación y la estrategia recomendada son:
+`smart_scraper/estrategia.py` convierte el diagnóstico del inspector en un `Scenario` (etiqueta, estrategia, motivo, señales y bandera `blocked`) mediante `classify_scenario`. Es heurístico: apoya la decisión del operador, no sustituye la revisión legal.
 
 | Escenario detectado | Estrategia recomendada |
 |---|---|
-| CAPTCHA o bloqueo (HTTP 403/429) | `detener` (incidencia; no se resuelve ni se evade) |
+| CAPTCHA o bloqueo (HTTP 403/429) | `detener` (incidencia; solo con Selenium/Playwright desde la interfaz se pausa para intervención humana) |
 | Requiere autenticación | `detener`, salvo permisos legítimos |
 | API JSON | `api` (con autorización confirmada) |
 | Scroll infinito | `selenium` con desplazamientos acotados |
@@ -78,11 +43,118 @@ El módulo `smart_scraper/estrategia.py` convierte el `InspectionReport` del ins
 | Tablas | `requests` |
 | HTML estático | `requests` |
 
-Las señales secundarias (paginación, tablas, endpoints API candidatos, etc.) se listan en `signals`, de modo que un sitio con JavaScript y paginación se informa como tal. La clasificación es heurística: apoya la decisión del operador, no sustituye la revisión legal.
+### Límites legales intactos
+
+La extracción se detiene ante rutas que `robots.txt` no permite, respuestas 401/403/429, formularios de login y CAPTCHA, y nunca los evade. Con Requests o API (o sin interfaz) el CAPTCHA detiene la ejecución. Con Selenium o Playwright desde la interfaz se **pausa**: el navegador sigue abierto (si estaba en headless se relanza visible con las cookies copiadas) y un aviso ofrece **Continuar**, **Omitir esta página** y **Cancelar extracción**; una persona resuelve el CAPTCHA a mano. Omitir (o agotar la espera, 300 s por defecto) registra la URL como omitida; Cancelar guarda lo extraído con estado `cancelled`. Cada evento queda en el log y en el informe. Se mantienen los límites de páginas, registros y pausa mínima (máximo configurable por código: 10 páginas, 1 000 registros, 5 desplazamientos, 5 clics en «cargar más», pausa mínima de 1 s, 2 MB por documento).
+
+## Conjuntos de datos y selección del principal
+
+Una ejecución produce varios **conjuntos de datos** con nombre (`ConjuntoDatos`, en `smart_scraper/conjuntos.py`), cada uno con su origen documentado: nombre, tipo, descripción, registros, origen de cada campo, URL de origen, selector de registros y marca de principal. Tipos (`conjuntos.TIPOS_CONJUNTO`):
+
+| Tipo | Qué contiene |
+|---|---|
+| `registros_html` | Elementos repetidos de la página (tarjetas, filas, artículos) |
+| `tabla_html` | Tabla HTML con sus encabezados |
+| `api_json` | Respuesta JSON de una API que la página consulta; capturada del tráfico (Selenium: registros de rendimiento y CDP; Playwright: `page.on("response")`) o del endpoint autorizado en modo API |
+| `json_embebido` | JSON-LD y estado inicial embebido (`__NEXT_DATA__`) |
+| `metadatos` | Título, descripción, Open Graph, idioma y canonical |
+| `enlaces`, `imagenes`, `documentos` | Enlaces, imágenes (src, alt) y enlaces a archivos descargables |
+| `encabezados`, `texto` | Títulos h1-h6 y párrafos del contenido principal |
+| `dom` | Jerarquía DOM completa (solo con la opción avanzada) |
+
+**Conjunto principal.** `fuentes.seleccionar_principal` marca exactamente un conjunto según `fuentes.puntuar`. Prioridad: `api_json` con al menos 3 registros y 3 campos; `registros_html`; `json_embebido` con varios registros; `api_json` pequeño; la tabla más grande; jerarquía DOM; texto; y al final documentos, encabezados, enlaces, metadatos e imágenes. Dentro de un nivel manda `registros × min(columnas, 12)`. Una API cuyo nombre de ruta es de traducciones, configuración, idioma, banners o menús, o cuyos registros son la misma cosa en otro idioma, baja al nivel mínimo y no puede ser principal. Es una heurística: los demás conjuntos se guardan igual.
+
+## Calidad de los datos
+
+- Se descartan bloques ocultos o de configuración (`hidden`, `aria-hidden`, `display:none`, clases `sr-only`/`d-none`, metadatos de plantillas tipo AEM) y valores que parecen código o configuración (`sec-spacing`, `bg-primary-blue`, `false`).
+- Se descartan las APIs de analítica, publicidad, cookies, consentimiento y encuestas (por host y por ruta). Traducciones, banners e idioma se guardan, pero nunca son el principal.
+- Se repara el mojibake (acentos mal codificados) y se limpia el HTML residual.
+- Las URL de enlaces e imágenes se vuelven absolutas.
+- Los nombres de campo son semánticos (`slug_columna`, `nombres_unicos`) y únicos dentro del conjunto.
+- Limpieza general: recortar y colapsar espacios, vacíos a nulo y eliminar duplicados; cada columna registra estas transformaciones en el linaje.
+
+## Salidas y nomenclatura de archivos
+
+Cada ejecución crea una carpeta `extracciones/<sitio>_<AAAA-MM-DD>_<HHMM>/` (con `_2`, `_3`… si ya existe). `<sitio>` sale del host (`storage.etiqueta_sitio`): sin `www.` ni sufijo público y con el subdominio detrás si lo hay (`www.worldbank.org` → `worldbank`; `data.worldbank.org` → `worldbank_data`; `books.toscrape.com` → `toscrape_books`). Todos los archivos llevan ese prefijo y siempre se generan todos los formatos, sin elegirlos. Ejemplo real: `extracciones/redalyc_2026-12-02_1116/`.
+
+| Archivo | Formato | Contenido |
+|---|---|---|
+| `<sitio>_LEEME.md` | Markdown | Reporte legible, empezar aquí: lista y explica cada archivo, el conjunto principal, calidad, cambios y avisos |
+| `<sitio>_dataset.xlsx` | Excel | Hoja `resumen`, una hoja por conjunto (el principal primero) y `linaje` |
+| `<sitio>_datos.json` | JSON | Todos los conjuntos con descripción, tipo, origen de campos y registros |
+| `<sitio>_base_datos.sqlite` | SQLite | Una tabla por conjunto (columnas numéricas tipadas) más `linaje`, `ejecucion` y `conjuntos` |
+| `<sitio>_linaje.csv` | CSV | Origen de cada columna, % completo, ejemplo y limpieza |
+| `<sitio>_reporte.json` | JSON | Reporte técnico estructurado, con claves en español |
+| `<sitio>_perfil.json` | JSON | Configuración usada, sin credenciales |
+| `<sitio>_ejecucion.log` | Texto | Registro técnico de esa ejecución |
+| `csv/<sitio>_<conjunto>.csv` | CSV (UTF-8 con BOM) | Un archivo por conjunto |
+| `extracciones/extracciones.sqlite` | SQLite | Base central con todas las ejecuciones de todos los sitios |
+| `extracciones/indice_extracciones.csv` | CSV | Una fila por ejecución: fecha, carpeta, sitio, método, estado, registros |
+
+Las ejecuciones bloqueadas o fallidas solo dejan LEEME, reporte y log. PostgreSQL y MongoDB son opcionales: se usan solo si existe `SCRAPER_POSTGRES_DSN` o `SCRAPER_MONGODB_URI` y el driver está instalado (guardan el conjunto principal y el linaje); si no, se omiten en silencio. Las cadenas de conexión no se guardan en código ni en perfiles.
+
+## Base central SQLite y linaje
+
+Toda ejecución, también las bloqueadas o fallidas, se agrega a `extracciones/extracciones.sqlite` (`smart_scraper/base_central.py`):
+
+| Tabla o vista | Contenido |
+|---|---|
+| `ejecuciones` | Una fila por ejecución: fecha, sitio, URL, método, estado, carpeta, conjunto principal, registros, avisos y error |
+| `conjuntos` | Una fila por conjunto de cada ejecución: tipo, descripción, URL de origen, registros, columnas, si es el principal |
+| `registros` | Una fila por registro; `datos` es un objeto JSON `{columna: valor}` |
+| `linaje` | Linaje por columna (mismas columnas que el CSV) |
+| `v_ultimas_ejecuciones` | Ejecuciones de la más reciente a la más antigua |
+| `v_registros_principales` | Registros del conjunto principal de cada ejecución, con sitio y fecha |
+| `v_ultima_por_sitio` | La ejecución más reciente de cada sitio |
+
+```sql
+SELECT sitio, fecha_hora,
+       json_extract(datos, '$.titulo')  AS titulo,
+       json_extract(datos, '$.autores') AS autores
+FROM v_registros_principales
+WHERE sitio = 'redalyc.org';
+```
+
+Los nombres de campo dependen del conjunto principal de cada sitio. Desde Python, `base_central.leer_conjunto(base, id_ejecucion, conjunto)` reconstruye un conjunto como `DataFrame`.
+
+**Linaje.** Cada conjunto aporta una fila por columna (`transform.COLUMNAS_LINAJE`) al CSV, a la hoja `linaje` de Excel y a las tablas `linaje` de SQLite y de la base central: `conjunto`, `columna`, `archivo`, `tipo_conjunto`, `origen` (selector CSS, ruta JSON o meta etiqueta), `url_origen`, `metodo`, `fecha_extraccion`, `registros_con_valor`, `registros_vacios`, `porcentaje_completo`, `ejemplo_valor` (truncado a 80 caracteres), `requerido`, `transformaciones` e `id_ejecucion`.
+
+## Validación en vivo con los tres motores
+
+El 1 y el 2 de diciembre de 2026 se ejecutó la configuración de la interfaz mínima (`config_extraer_todo`) en vivo con tres sitios reales y los tres motores, con pocas peticiones por sitio y dentro de los límites de la herramienta. Las pruebas automatizadas simulan los navegadores; esta validación los ejerce de verdad.
+
+| Sitio | Motor | Resultado |
+|---|---|---|
+| books.toscrape.com | Automático (eligió Requests) y Playwright | 5 páginas; 100 libros × 6 columnas en ambos casos |
+| redalyc.org (página de artículos) | Automático (cambió a Selenium) | 10 artículos × 53 columnas, con acentos correctos tras reparar el mojibake |
+| redalyc.org (portada) | Playwright | Principal `api_paisesproduccion` con 174 registros, más otras APIs capturadas y 40 registros HTML |
+| worldbank.org/en/home | Selenium y Playwright | 8 tarjetas de programas con imagen absoluta, título, descripción y enlace; además JSON-LD, metadatos, enlaces e imágenes |
+
+![Figura 6. Resultado de la extracción de redalyc.org: Automático cambió a Selenium y el conjunto principal es la API api_paisesproduccion (174 registros, 7 columnas), entre 11 conjuntos.](figuras/figura6_resultado_redalyc.png)
+
+`extracciones/indice_extracciones.csv` registra, por ejemplo, la extracción de worldbank.org con el método automático (13 conjuntos, 8 registros principales) y con Playwright (14 conjuntos, 8 registros principales). redalyc.org alimenta su mapa de producción por país con un JSON y worldbank.org arma sus tarjetas con JavaScript: capturar las APIs del tráfico y renderizar con navegador es lo que permite obtener esos datos.
+
+## Pruebas automatizadas
+
+155 pruebas aprobadas (`python -m pytest -o addopts="" -q`: 155 passed). Usan un servidor HTTP local con sitios simulados y adaptadores de navegador simulados, así que no envían solicitudes a páginas públicas y no sustituyen la validación en vivo. La prueba visual de la interfaz se omite si Tk no puede abrir una ventana; no es un fallo.
+
+| Archivo | Pruebas | Área |
+|---|---|---|
+| `tests/test_pipeline.py` | 14 | Flujo completo contra sitios simulados (estático, JavaScript, carga bajo demanda, API, paginación, tabla, autenticación, CAPTCHA) |
+| `tests/test_progreso_y_cambios.py` | 18 | Progreso de 9 pasos, clasificador de escenarios, cambios entre ejecuciones |
+| `tests/test_captcha_intervencion.py` | 25 | Pausa por CAPTCHA con intervención humana |
+| `tests/test_autoselect.py` | 15 | Selección automática de registros, campos y paginación |
+| `tests/test_fuentes.py` | 35 | Tablas, JSON-LD, metadatos, captura de APIs, calidad y selección del principal |
+| `tests/test_jerarquia_dom.py` | 6 | Jerarquía DOM completa |
+| `tests/test_salidas.py` | 32 | Carpetas con nombre del sitio, todos los formatos, LEEME y linaje |
+| `tests/test_base_central.py` | 5 | Base central y vistas |
+| `tests/test_gui.py` | 5 | Interfaz mínima |
+
+![Figura 5. Ejecución de pytest: 155 pruebas aprobadas.](figuras/figura5_pytest_155.png)
 
 ## Detección de cambios entre ejecuciones
 
-`compare_and_store_snapshot` (`smart_scraper/storage.py`) guarda por host el último snapshot y lo compara con la ejecución actual. Además de campos añadidos/faltantes, endpoints nuevos/eliminados y variación de registros, ahora registra:
+`compare_and_store_snapshot` (`smart_scraper/storage.py`) guarda por host el último snapshot y lo compara con la ejecución actual. Además de campos añadidos/faltantes, endpoints nuevos/eliminados y variación de registros, registra:
 
 - `selector_changes`: selectores CSS/rutas de campo (y `_item_selector`) que cambiaron, con valor anterior y posterior;
 - `new_columns`: columnas que aparecen respecto a la ejecución previa;
@@ -90,9 +162,11 @@ Las señales secundarias (paginación, tablas, endpoints API candidatos, etc.) s
 - `record_count_previous`, `record_count_delta` y `record_count_percent`: volumen anterior, diferencia absoluta y porcentaje;
 - `changes_detected`: bandera global; el log indica «línea base creada», «cambios detectados» o «sin cambios».
 
-La tabla `run_snapshots` se **migra automáticamente** (`ALTER TABLE` para `selectors` y `json_structure`) si proviene de una versión anterior, sin perder datos. No se comparan los valores de cada campo entre ejecuciones ni se inspecciona el tráfico de red.
+La tabla `run_snapshots` se **migra automáticamente** (`ALTER TABLE` para `selectors` y `json_structure`) si proviene de una versión anterior, sin perder datos. El historial vive en `extracciones/.historial_cambios.sqlite3`. No se comparan los valores de cada campo entre ejecuciones.
 
-## Evidencia multisitio: matriz de escenarios
+## Evidencia multisitio previa (20 de noviembre de 2026)
+
+Evidencia anterior a la interfaz «Extraer todo»: cada escenario es una configuración `ScrapeConfig` con selectores explícitos. Sigue siendo válida para demostrar los límites legales y los mecanismos cubiertos, pero no describe la interfaz actual.
 
 `scripts/evidencia_extraccion.py` ejecuta **10 escenarios declarativos** (cada uno es solo una configuración `ScrapeConfig`; no hay un scraper por sitio) a través del mismo motor `smart_scraper.app.run_job`. Controles de cortesía: consulta previa de `robots.txt` (si no permite la ruta, el escenario se omite y se registra), User-Agent identificado, pausa de 2 s, máximo 3 páginas por escenario y una sola corrida (~30 peticiones públicas). Se usan sandboxes de práctica (`quotes.toscrape.com`, `books.toscrape.com`, `scrapethissite.com`) y demos públicas de CAPTCHA.
 
@@ -191,28 +265,29 @@ Con la evidencia recogida, los dos sandboxes son viables; INEGI, Banco Mundial, 
 
 ## Datos y entregables
 
-- **Dataset de libros** (`datasets/`): 100 libros extraídos de `books.toscrape.com` (sandbox de práctica) el 2026-11-09 con la propia herramienta (`scripts/build_dataset.py`), 5 páginas, pausa de 1,5 s. Se hicieron dos corridas, una con Requests y otra con Selenium headless sobre Chrome, y ambas obtuvieron 100 registros. Tras la limpieza (precio a `float`, rating de 1 a 5, stock a booleano, URL absoluta, deduplicación) se publica en `books_toscrape.sqlite` (tablas `books` y `lineage`), `books_toscrape.csv` y `books_toscrape.xlsx`. El diccionario de datos y las estadísticas están en `datasets/README.md`.
-- **Dataset consolidado multisitio** (`datasets/multisitio/`, generado el 2026-11-20): `dataset_multisitio.sqlite` (tabla `registros` en formato largo con 817 filas, `linaje`, `ejecuciones` con una fila por escenario y una tabla ancha tipada `esc_<escenario>` por cada extracción exitosa), `dataset_multisitio.xlsx` (hoja `resumen`, una hoja por escenario y hoja `linaje`) y `dataset_multisitio.csv`; `runs/<escenario>/` conserva el informe, los registros y el perfil crudos de cada ejecución. Se regenera con `python scripts/evidencia_extraccion.py` (requiere Chrome, ~2 min).
-- `examples/sample_dataset.csv` y `examples/sample_lineage.csv`: dataset sintético de demostración.
-- Cada fila de linaje registra ejecución, URL de origen, instante UTC, método, campo, valor, validación y transformaciones.
-- `report-<id>.json`, `smart_scraper.log` y `profiles/<host>.json`: informe, log y perfil técnico sin encabezados de autenticación.
-- SQLite conserva registros, linaje y último snapshot por host; CSV/Excel generan una hoja/archivo auxiliar para linaje.
-- **Video de demostración:** `video/demo_avance.mp4` (3:20, 1920x1080) muestra la GUI con el panel de progreso recorriendo distintos escenarios; `video/demo_en_vivo.mp4` se conserva como versión previa.
+- **Extracciones actuales** (`extracciones/`, una carpeta por ejecución y la base central): son el producto de la herramienta; no se versionan en git.
+- **Dataset de libros** (`datasets/`, 2026-11-09): 100 libros de `books.toscrape.com` extraídos con la herramienta (`scripts/build_dataset.py`, configuración explícita por código), 5 páginas, pausa de 1,5 s, con Requests y con Selenium (ambas, 100 registros). Tras la limpieza (precio a `float`, rating de 1 a 5, stock a booleano, URL absoluta, deduplicación) se publica en `books_toscrape.sqlite`, `.csv` y `.xlsx`; el diccionario de datos está en `datasets/README.md`.
+- **Dataset consolidado multisitio** (`datasets/multisitio/`, 2026-11-20, evidencia previa): `dataset_multisitio.sqlite` (817 filas en `registros`, `linaje`, `ejecuciones` y una tabla tipada por escenario), `.xlsx` y `.csv`; se regenera con `python scripts/evidencia_extraccion.py` (requiere Chrome).
+- `examples/sample_dataset.csv` y `examples/sample_lineage.csv`: datos sintéticos de demostración.
+- **Video principal** (`video/demo_extraccion_total.mp4`, 5:00, 1920x1080, con versión sin subtítulos y guion en `video/guion_demo_extraccion_total.md`): grabación real de la interfaz actual con los tres escenarios en vivo (books.toscrape.com con Automático/Requests, redalyc.org con Automático que cambia a Selenium y worldbank.org con Playwright), la carpeta de salida con el LEEME, el Excel, la base central consultada con SQL y las 155 pruebas. Las figuras de este informe son fotogramas de ese video. Los videos de noviembre (`video/demo_avance.mp4`, 3:20, y `video/demo_en_vivo.mp4`, 3:16) se conservan como versiones previas con la interfaz anterior.
 
 ## Cumplimiento de entregables
 
 | Entregable | Evidencia | Estado |
 |---|---|---|
-| Código Selenium documentado | `smart_scraper/extractor.py` (`_acquire_selenium`: esperas explícitas, clics y scrolls acotados, detección de CAPTCHA/login), docstrings en español | Cumplido |
-| Dataset SQLite / CSV / Excel | `datasets/books_toscrape.*` (100 libros) y `datasets/multisitio/dataset_multisitio.*` (186 registros, 7 escenarios) | Cumplido |
-| Informe técnico | `docs/INFORME_TECNICO.md` y `docs/INFORME_TECNICO.docx` | Cumplido |
+| Código Selenium documentado | `smart_scraper/extractor.py` (`_acquire_selenium`, sesión de navegador con esperas explícitas, desplazamientos acotados, captura de APIs, detección de CAPTCHA/login), docstrings en español | Cumplido |
+| Dataset SQLite / CSV / Excel / JSON | `extracciones/` (cada ejecución en todos los formatos, con linaje y base central); `datasets/books_toscrape.*` (100 libros) y `datasets/multisitio/` (evidencia previa) | Cumplido |
+| Informe técnico | `docs/INFORME_TECNICO.md`, `.docx` y `.pdf` | Cumplido |
 | Evidencia de clasificación de sitios y viabilidad legal | Sección «Clasificación de esquemas de protección y viabilidad legal», `docs/evidencias/sitios_2026-11-09.json` y matriz `docs/evidencias/MATRIZ_ESCENARIOS.md` | Cumplido (preliminar; no es asesoría legal) |
-| Pruebas automatizadas | `tests/` (32 pruebas aprobadas) | Cumplido |
-| Video de 3 a 5 minutos | `video/demo_avance.mp4` (nuevo, 3:20) y `video/demo_en_vivo.mp4` (previo, 3:16) | Cumplido |
+| Validación en vivo | Sección «Validación en vivo con los tres motores» | Cumplido |
+| Pruebas automatizadas | `tests/` (155 pruebas aprobadas) | Cumplido |
+| Video de 3 a 5 minutos | `video/demo_extraccion_total.mp4` (5:00) con guion en `video/guion_demo_extraccion_total.md`; versiones previas: `video/demo_avance.mp4` y `video/demo_en_vivo.mp4` | Cumplido |
 
 ## Limitaciones conocidas y siguientes pruebas autorizadas
 
-- Las pistas de API y de comportamiento dinámico se obtienen del HTML y JavaScript visibles; no existe captura exhaustiva de tráfico de red del navegador.
-- La detección de CAPTCHA, login, botón de carga e infinite scroll es heurística y puede producir falsos positivos/negativos.
-- La autenticación de navegador requiere que el usuario gestione legítimamente la sesión; la aplicación no automatiza login ni guarda cookies.
-- Para completar la evaluación real, el operador debe obtener autorización, registrar URLs y propósito, verificar robots/términos, fijar un horario y límites más conservadores y documentar resultados y datos personales minimizados.
+- **Selección heurística:** la detección de registros, campos, paginación, CAPTCHA, login, scroll infinito y del conjunto principal usa heurísticas (puntaje por tipo y tamaño) y puede equivocarse; el LEEME y el linaje permiten revisar qué se eligió y por qué.
+- **Validación en vivo acotada:** Selenium y Playwright se validaron en tres sitios (books.toscrape.com, redalyc.org, worldbank.org), con pocas peticiones; no hay garantía para otros sitios con protecciones, estructuras o APIs distintas.
+- **PostgreSQL y MongoDB** solo se prueban con mocks (se activan únicamente con la variable de entorno y el driver); no se verificaron contra servidores reales.
+- **APIs capturadas:** se examinan hasta 30 respuestas JSON por página (2 MB cada una) y se descartan las de analítica, cookies, consentimiento y encuestas; una API útil con nombre de ruta de configuración podría quedar como secundaria. Los desplazamientos son fijos (3).
+- **Evidencia de noviembre:** usa sandboxes y demos públicas con la configuración de esa fecha; demuestra el motor y los límites legales, no la viabilidad de portales reales. La autenticación se evidencia como detección y detención; la herramienta no automatiza login ni guarda cookies (la sesión la gestiona legítimamente el usuario).
+- **Evaluación legal preliminar:** no es asesoría legal. Para una evaluación real, el operador debe obtener autorización, registrar URLs y propósito, verificar robots y términos, fijar límites conservadores y minimizar datos personales.

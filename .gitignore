@@ -21,3 +21,10 @@ video/_avance_*
 video/demo_output_avance/
 
 extracciones/
+
+# Demo "Extraer todo"
+video/demo_output_extraccion_total/
+video/_total_*
+
+# Entregables generados (video, informe PDF y zip)
+entregables/
